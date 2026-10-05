@@ -15,7 +15,7 @@ exclude-newer = "2026-09-21T16:53:27.52001158Z"
 exclude-newer-span = "P7D"
 
 [[package]]
-name = "ai-buildcamp-project"
+name = "component-alternate-finder"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
