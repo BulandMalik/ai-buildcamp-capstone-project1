@@ -1,0 +1,87 @@
+[project]
+name = "procurement-app"
+version = "0.1.0"
+description = "Procurement assistant: cited Q&A over electronics datasheets (Azure OpenAI, OpenAI or Ollama)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.32",
+  "pydantic>=2.9",
+  "pydantic-settings>=2.6",
+  "python-multipart>=0.0.18",
+  "httpx>=0.28",
+  "psycopg[binary,pool]>=3.2",
+  "pgvector>=0.3",
+  "pypdfium2>=4.30",
+  # Assistant: LangGraph agent; langchain-openai reaches Azure OpenAI, OpenAI and Ollama.
+  "langgraph>=1.2",
+  "langchain-core>=1.8",
+  "langchain-openai>=1.8",
+  # Tracing and eval experiments, sent only to the self-hosted Langfuse when enabled.
+  "langfuse>=5.2",
+  "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+# Heavy (PyTorch). Installed only in the worker image.
+worker = ["docling>=2.60"]
+
+[dependency-groups]
+# semgrep is installed as a tool (`uv tool install semgrep`), not here: its own
+# dependencies would otherwise show up in pip-audit of the app environment.
+dev = [
+  "pytest>=8.3",
+  "pytest-cov>=6.0",
+  "ruff>=0.8",
+  "mypy>=1.13",
+  "bandit>=1.8",
+  "pip-audit>=2.7",
+  "types-pyyaml>=6.0",
+]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/procurement_app"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+extend-exclude = [".ai", "frontend", "data"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF", "N"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+explicit_package_bases = true
+exclude = ['^\.ai/', '^frontend/', '^data/', '^\.venv/', '^build/']
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["docling.*", "pypdfium2.*", "pgvector.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = "-m 'not integration'"
+markers = [
+  "integration: needs the compose stack (Postgres, Ollama); run with `make test-integration`",
+]
+
+[tool.coverage.run]
+source = ["src/procurement_app"]
+branch = true
+
+[tool.coverage.report]
+exclude_also = ["if TYPE_CHECKING:", "\\.\\.\\."]

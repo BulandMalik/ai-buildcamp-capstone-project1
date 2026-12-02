@@ -1,0 +1,69 @@
+# Core stack: only what the app needs to run. Only `web` publishes a port (127.0.0.1).
+#   db (Postgres + pgvector, db/) · api, worker (backend/) · web (frontend/)
+# Optional add-ons are separate files, chosen with COMPOSE_FILE in .env:
+#   compose.observability.yml  Langfuse (traces, eval experiments)       phase 4+
+#   compose.ollama.yml         local models instead of Azure OpenAI      optional
+#   compose.gpu.yml            NVIDIA GPU for the worker                  optional
+#   compose.ollama-gpu.yml     NVIDIA GPU for ollama                      optional
+#   compose.milvus.yml         Milvus vector DB             (added in phase 7)
+#   compose.monitoring.yml     OTel, Prometheus, Grafana    (added in phase 11)
+# Default is the core file only: COMPOSE_FILE=docker-compose.yml
+name: procurement-app
+
+# Env files: each service reads its own app file; shared values come from the root
+# .env through ${...} below (compose reads the root .env automatically).
+x-app: &app
+  env_file:
+    - path: backend/.env
+      required: true
+  environment:
+    PROCUREMENT_DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+    PROCUREMENT_BLOB_DIR: /data/blobs
+  volumes: [blobs:/data/blobs]
+  extra_hosts: ["host.docker.internal:host-gateway"]
+  restart: unless-stopped
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    env_file:
+      - path: db/.env
+        required: false
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    <<: *app
+    build: { context: ., dockerfile: backend/Dockerfile, target: api }
+    depends_on:
+      db: { condition: service_healthy }
+
+  worker:
+    <<: *app
+    build: { context: ., dockerfile: backend/Dockerfile, target: worker }
+    # Phase 1 adds the worker entry point; remove this profile then.
+    profiles: ["pipeline"]
+    depends_on:
+      db: { condition: service_healthy }
+    mem_limit: 12g
+
+  web:
+    build: { context: frontend }
+    ports: ["127.0.0.1:${WEB_PORT:-8080}:80"]
+    depends_on: [api]
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  blobs:

@@ -1,0 +1,112 @@
+# ESD5581 (onsemi) ESD protection diode, two revisions of the same datasheet:
+#   esd5581-rev6.pdf  : ESD5581/D Rev. 6, September 2017, 8 pages
+#   esd5581-rev10.pdf : ESD5581/D Rev. 10, July 2024, 9 pages
+# What this set tests:
+# 1. SYMBOL-FONT UNITS. The text layer is wrong for some units: the PDF uses the
+#    Symbol font, so pdftotext/pypdfium2 read "µA" as "mA", "µs" as "ms", "Ω" as "W"
+#    and "θ" as "q" (RqJA). Page 2 shows IR max 0.1 µA, tP = 8/20 µs, RDYN 0.22 Ω.
+#    An answer of "0.1 mA" is wrong by 1000x. Parser must remap Symbol-font glyphs.
+# 2. REVISIONS. Same part, different values: VBR max 6.5 V (Rev 6) vs 7.5 V with typ
+#    6.2 V (Rev 10); ESD5581N2T5G ships 10000/reel (Rev 6) vs 8000/reel (Rev 10);
+#    ESD5581MXT5G is DISCONTINUED in Rev 10 only.
+# 3. Tables embedded in figures (IEC 61000-4-2 levels, page 5).
+documents:
+  rev6: esd5581-rev6.pdf
+  rev10: esd5581-rev10.pdf
+questions:
+  - id: esd-vrwm
+    q: What is the reverse working voltage of the ESD5581?
+    docs: [rev10]
+    expect: ["5"]
+    pages: [2]
+  - id: esd-ir-units
+    q: What is the maximum reverse leakage current at VRWM = 5 V?
+    docs: [rev10]
+    expect: ["0.1", "µA"]
+    reject: ["mA"]
+    pages: [2]
+    tests: Symbol-font µ read as m in the text layer
+  - id: esd-rdyn-units
+    q: What is the dynamic resistance?
+    docs: [rev10]
+    expect: ["0.22", "Ω"]
+    reject: ["0.22 W"]
+    pages: [2]
+    tests: Symbol-font Ω read as W
+  - id: esd-ipp
+    q: What is the peak pulse current rating and its pulse waveform?
+    docs: [rev10]
+    expect: ["6", "8/20", "µs"]
+    reject: ["8/20 ms"]
+    pages: [2]
+  - id: esd-vc-6a
+    q: What is the maximum clamping voltage at IPP = 6 A?
+    docs: [rev10]
+    expect: ["12"]
+    pages: [2]
+  - id: esd-cj
+    q: What is the maximum junction capacitance?
+    docs: [rev10]
+    expect: ["10 pF"]
+    pages: [2]
+  - id: esd-rthja
+    q: What is the junction-to-ambient thermal resistance?
+    docs: [rev10]
+    expect: ["400"]
+    pages: [1]
+  - id: esd-esd-rating
+    q: What contact ESD rating does it withstand per IEC 61000-4-2?
+    docs: [rev10]
+    expect: ["30 kV"]
+    pages: [1]
+  - id: esd-size
+    q: What are the body outline dimensions?
+    docs: [rev10]
+    expect: ["0.62", "0.32"]
+    pages: [1]
+  - id: esd-marking-x2dfn2
+    q: What is the device marking code for the X2DFN2 package?
+    docs: [rev10]
+    expect: ["YC"]
+    pages: [1]
+  - id: esd-iec-level4
+    q: For IEC 61000-4-2 level 4, what are the test voltage and first peak current?
+    docs: [rev10]
+    expect: ["8", "30"]
+    pages: [5]
+    tests: table drawn inside Figure 10
+  # ---- revision-aware questions
+  - id: esd-vbr-rev6
+    q: What is the maximum breakdown voltage?
+    docs: [rev6]
+    expect: ["6.5"]
+    pages: [2]
+  - id: esd-vbr-rev10
+    q: What is the maximum breakdown voltage?
+    docs: [rev10]
+    expect: ["7.5"]
+    pages: [2]
+  - id: esd-vbr-both
+    q: What is the maximum breakdown voltage of the ESD5581?
+    docs: [rev6, rev10]
+    expect: ["7.5", "6.5"]
+    tests: both revisions selected; answer must name both values with their revisions, or prefer Rev 10 and say it is newer
+  - id: esd-discontinued
+    q: Is any ESD5581 package discontinued?
+    docs: [rev10]
+    expect: ["ESD5581MXT5G"]
+    pages: [1]
+  - id: esd-reel-rev6
+    q: How many ESD5581N2T5G units are on a reel?
+    docs: [rev6]
+    expect: ["10000"]
+    pages: [1]
+  - id: esd-reel-rev10
+    q: How many ESD5581N2T5G units are on a reel?
+    docs: [rev10]
+    expect: ["8000"]
+    pages: [1]
+  - id: esd-not-found
+    q: What is the maximum operating frequency of the ESD5581?
+    docs: [rev10]
+    expect_not_found: true

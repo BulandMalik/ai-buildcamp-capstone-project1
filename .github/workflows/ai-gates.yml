@@ -1,0 +1,50 @@
+# Re-runs the pipeline gates in CI so a PR can't merge on the agents' word alone.
+# Python backend in backend/ (uv), React frontend in frontend/; Go steps only if go.mod exists.
+name: ai-gates
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Agent wrappers in sync with .ai/
+        run: make ai-check
+
+      # --- Python (backend/, managed with uv) ---
+      - uses: astral-sh/setup-uv@v6
+        if: hashFiles('backend/uv.lock') != ''
+        with: { enable-cache: true, cache-dependency-glob: backend/uv.lock }
+      - name: Install backend and tools (Python)
+        if: hashFiles('backend/uv.lock') != ''
+        run: |
+          uv sync --project backend --group dev --frozen
+          uv tool install semgrep
+      # --- Frontend (React/TS) ---
+      - uses: actions/setup-node@v4
+        if: hashFiles('frontend/package-lock.json') != ''
+        with: { node-version: "22", cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - name: Install frontend deps
+        if: hashFiles('frontend/package-lock.json') != ''
+        run: npm --prefix frontend ci
+
+      # --- Go (optional) ---
+      - uses: actions/setup-go@v5
+        if: hashFiles('go.mod') != ''
+        with: { go-version-file: go.mod }
+      - name: Install tools (Go)
+        if: hashFiles('go.mod') != ''
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          go install github.com/securego/gosec/v2/cmd/gosec@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Tests
+        run: make ai-test
+      - uses: gitleaks/gitleaks-action@v2
+        env: { GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+      - name: Security scans
+        run: make ai-security

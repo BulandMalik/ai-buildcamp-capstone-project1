@@ -1,0 +1,4 @@
+# Project-scoped Codex settings. Custom agents are in .codex/agents/ (generated).
+# Subagents inherit sandbox and approval settings from the session that spawns them.
+[agents]
+max_concurrent_threads_per_session = 2

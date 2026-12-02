@@ -1,0 +1,21 @@
+# Questions across several datasheets at once (all four fixtures selected).
+# Tests that retrieval filters and citations point to the right document.
+documents: [sit7101.pdf, pds3200.pdf, esd5581-rev6.pdf, esd5581-rev10.pdf]
+questions:
+  - id: x-aec-q101
+    q: Which of these parts has an AEC-Q101 qualified version?
+    expect: ["PDS3200"]
+    cite_documents: [pds3200.pdf]
+  - id: x-msl
+    q: What moisture sensitivity level is each part rated for?
+    expect: ["MSL3", "Level 1"]
+    cite_documents: [sit7101.pdf, pds3200.pdf]
+    tests: one answer combining facts from two documents, each cited separately
+  - id: x-solder-temp
+    q: What is the maximum soldering temperature of the ESD5581 and of the SiT7101?
+    expect: ["260"]
+    cite_documents: [esd5581-rev10.pdf, sit7101.pdf]
+  - id: x-wrong-part
+    q: What is the clamping voltage of the PDS3200?
+    expect_not_found: true
+    tests: clamping voltage exists only for the ESD5581; must not borrow it

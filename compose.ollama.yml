@@ -1,0 +1,22 @@
+# Add-on: Ollama container for fully local models (instead of Azure OpenAI).
+# Enable: COMPOSE_FILE=docker-compose.yml:compose.ollama.yml, set the provider lines in
+# .env to ollama, then `make pull-models`. macOS: run Ollama natively instead and set
+# PROCUREMENT_OLLAMA_BASE_URL=http://host.docker.internal:11434 (no add-on needed).
+services:
+  ollama:
+    image: ollama/ollama:${OLLAMA_IMAGE_TAG:-latest}
+    environment:
+      OLLAMA_KEEP_ALIVE: 30m
+      # The app uses Ollama's OpenAI-compatible API, which cannot set num_ctx per
+      # request. The small default would silently cut off retrieved sources.
+      OLLAMA_CONTEXT_LENGTH: "16384"
+      OLLAMA_MAX_LOADED_MODELS: "2" # embedder + chat/vision model stay resident
+    volumes: [ollama:/root/.ollama]
+    restart: unless-stopped
+
+  api:
+    depends_on:
+      ollama: { condition: service_started }
+
+volumes:
+  ollama:

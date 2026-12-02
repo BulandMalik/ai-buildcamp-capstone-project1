@@ -1,0 +1,4 @@
+# frontend/.env IS copied into the build on purpose: Vite bakes VITE_* values into the
+# public bundle. That is why frontend/.env must never hold secrets.
+node_modules
+dist

@@ -1,0 +1,8 @@
+# Build context is the repo root; only backend/ and db/migrations are copied.
+*
+!backend/pyproject.toml
+!backend/uv.lock
+!backend/README.md
+!backend/src/
+!db/migrations/
+**/__pycache__

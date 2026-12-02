@@ -1,0 +1,8 @@
+# Add-on: NVIDIA GPU for the worker (Docling layout and table models run 3 to 10x faster).
+# Needs nvidia-container-toolkit. For Ollama on the GPU also add compose.ollama-gpu.yml.
+services:
+  worker:
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
