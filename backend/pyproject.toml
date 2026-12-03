@@ -1,3 +1,30 @@
+# About TOML: Tom's Obvious, Minimal Language, a human-readable config format.
+# Syntax used in this file:
+#   key = value        a setting (strings, numbers, booleans, arrays)
+#   # ...              a comment (ignored by tools)
+#   [name]             a table: a group of related keys, written as [parent.child] when nested
+#   [[name]]           an array of tables: several entries with the same shape, as in
+#                      [[tool.mypy.overrides]]
+# Python reads this file as the project's single config file (PEP 621 and PEP 518).
+#
+# Backend configuration. One file holds packaging, lint, type, test and coverage settings.
+#
+# Sections:
+# [project]: package name, version and runtime dependencies (installed with the app).
+# [project.optional-dependencies]: extras you opt into. `worker` adds Docling (PyTorch),
+#   which only the worker image installs.
+# [dependency-groups]: development-only tools (pytest, ruff, mypy, ...).
+#   Install with `uv sync --group dev`.
+# [build-system]: how the package is built (hatchling).
+# [tool.hatch.build.targets.wheel]: which folder goes into the built wheel.
+# [tool.ruff] and [tool.ruff.lint]: linter and formatter settings, and the enabled rule sets.
+# [tool.ruff.lint.per-file-ignores]: rule exceptions per path (tests may use assert).
+# [tool.mypy] and [[tool.mypy.overrides]]: strict type checking, plus per-module exceptions.
+# [tool.pytest.ini_options]: test settings. Integration tests are skipped by default.
+# [tool.coverage.*]: what coverage measures and how the report is built.
+#
+# Each tool reads its own [tool.<name>] table and ignores the rest.
+
 [project]
 name = "procurement-app"
 version = "0.1.0"
@@ -30,6 +57,20 @@ worker = ["docling>=2.60"]
 [dependency-groups]
 # semgrep is installed as a tool (`uv tool install semgrep`), not here: its own
 # dependencies would otherwise show up in pip-audit of the app environment.
+# Dev tools. Each one checks or tests the code; none of them ships with the app.
+# pytest: runs the test suite. Finds test_*.py files under tests/, runs test_* functions,
+#   and reports failures. Plain `assert` statements are enough.
+# pytest-cov: plugin that adds coverage reporting to pytest (the --cov flags in scripts/ai/test.sh).
+# ruff: very fast linter and formatter (written in Rust). Replaces flake8, isort, pyupgrade
+#   and black. `ruff check` lints, `ruff format` rewrites code to one style.
+# mypy: static type checker. Reads type hints and reports mismatches without running the code,
+#   e.g. passing a str where an int is expected, or using a value that may be None.
+# bandit: security linter for Python. Flags risky patterns such as eval(), subprocess with
+#   shell=True, hardcoded passwords and weak hashes. Its options live in scripts/ai/security.sh
+#   (run with -ll: report medium and high severity only, and skip the tests folder).
+# pip-audit: checks the installed dependencies against vulnerability databases and reports
+#   CVEs along with the version that fixes each one.
+# types-pyyaml: type stubs for PyYAML, so mypy knows the types of the yaml module.
 dev = [
   "pytest>=8.3",
   "pytest-cov>=6.0",
@@ -44,44 +85,83 @@ dev = [
 requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
+# hatchling settings: which folders are packed into the wheel (the installable package file).
 [tool.hatch.build.targets.wheel]
 packages = ["src/procurement_app"]
 
+# ruff: linter and formatter. Commands: `ruff check` (lint) and `ruff format` (rewrite style).
 [tool.ruff]
+# Maximum line length. Rule E501 flags longer lines, and the formatter wraps at this width.
 line-length = 100
+# Python version the code must work on. Rules such as UP suggest syntax from this version
+# onward, so `list[str]` is preferred over `List[str]`.
 target-version = "py312"
+# Folders where first-party imports live. Lets the I (isort) rule tell own code from libraries.
 src = ["src", "tests"]
+# Folders ruff skips in addition to its defaults: non-Python code and data.
 extend-exclude = [".ai", "frontend", "data"]
 
+# Rule families to enable. Each letter is a prefix; the full list is in the ruff docs.
+# This list replaces ruff's default rules, so anything not listed here is not checked.
+#   E    pycodestyle errors         E711: `x == None` should be `x is None`
+#   W    pycodestyle warnings       W291: trailing whitespace
+#   F    Pyflakes                   F401: import never used; F841: variable never used
+#   I    isort                      I001: imports not sorted
+#   B    flake8-bugbear             B006: mutable default argument (`def f(x=[])`)
+#   UP   pyupgrade                  UP006: `List[str]` should be `list[str]`
+#   S    flake8-bandit (security)   S105: hardcoded password; S101: assert in app code
+#   SIM  flake8-simplify            SIM108: an if/else that can be a ternary
+#   RUF  ruff-specific rules        extra checks, e.g. ambiguous Unicode characters
+#   N    pep8-naming                N802: function name should be lowercase
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF", "N"]
 
+# Per-path exceptions. S101 (assert) is allowed in tests, since pytest relies on plain asserts.
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101"]
 
+# mypy: static type checker. Command: `mypy .` (run by `make ai-test`).
 [tool.mypy]
+# Check the code as if it runs on this Python version.
 python_version = "3.12"
+# Strict mode turns on the strictest checks: every function needs type hints, no implicit Any,
+# no unused `# type: ignore` comments, and so on.
 strict = true
+# Extra directory to search for modules, so `import procurement_app` resolves to src/.
 mypy_path = "src"
+# Treat src/ as the root of the packages (the src layout), so module names are correct.
 explicit_package_bases = true
+# Paths mypy skips: the agent folder, frontend, data, virtualenv and build output.
 exclude = ['^\.ai/', '^frontend/', '^data/', '^\.venv/', '^build/']
+# Plugin that understands Pydantic models (their generated __init__ and validation types).
 plugins = ["pydantic.mypy"]
 
+# Third-party libraries without type hints. Treat their missing type stubs as acceptable.
 [[tool.mypy.overrides]]
 module = ["docling.*", "pypdfium2.*", "pgvector.*"]
 ignore_missing_imports = true
 
+# pytest: test runner. Command: `pytest` (run by `make ai-test`).
 [tool.pytest.ini_options]
+# Where pytest looks for test files.
 testpaths = ["tests"]
+# Directories added to the import path, so tests can `import procurement_app` without installing it.
 pythonpath = ["src", "."]
+# Options applied to every run. `-m 'not integration'` skips tests marked as integration,
+# because they need the Docker stack. Run them with `make test-integration`.
 addopts = "-m 'not integration'"
 markers = [
   "integration: needs the compose stack (Postgres, Ollama); run with `make test-integration`",
 ]
 
+# coverage: measures which lines the tests execute (used via pytest-cov in `make ai-test`).
 [tool.coverage.run]
+# Measure only the application package, not tests or scripts.
 source = ["src/procurement_app"]
+# Also track whether each if/else branch ran, not just each line.
 branch = true
 
 [tool.coverage.report]
+# Extra lines to leave out of the report: `if TYPE_CHECKING:` blocks (type-only imports)
+# and `...` placeholder bodies.
 exclude_also = ["if TYPE_CHECKING:", "\\.\\.\\."]

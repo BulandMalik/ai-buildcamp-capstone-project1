@@ -60,7 +60,17 @@ same hexagonal layers: `domain/` (rules, no I/O), `application/` (ports and use 
 `adapters/inbound/` (HTTP, worker) and `adapters/outbound/` (databases, model APIs).
 Empty `__init__.py` files only mark Python packages and are not listed below.
 
-#### shared/ (used by every context; standard library only)
+`shared/` and `bootstrap/` are **not** bounded contexts. They play different roles:
+
+- **`shared/` is a shared kernel.** It holds the few types, ports and catalogs that
+  several contexts agree on. Every layer may import it, and it imports nothing from a
+  context. It stays standard-library only.
+- **`bootstrap/` is the composition root.** It is the only place that imports concrete
+  adapters (Postgres, OpenAI, Langfuse, FastAPI) and wires them into each context's ports.
+  It imports everything, but nothing imports it, and contexts never import each other
+  through it.
+
+#### shared/ (shared kernel: used by every context, not a bounded context; standard library only)
 
 | File | What it does |
 |------|--------------|
@@ -99,7 +109,7 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 | `application/ports.py` | File locator, page renderer (crop image, words in the box) and vision model |
 | `adapters/` | **(phase 6)** the route and the vision-model adapter |
 
-#### bootstrap/ (the only place that knows concrete classes and wires everything)
+#### bootstrap/ (composition root, not a bounded context: the only place that knows concrete classes and wires everything)
 
 | File | What it does |
 |------|--------------|

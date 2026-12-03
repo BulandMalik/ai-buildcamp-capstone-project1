@@ -1,7 +1,7 @@
 ---
 name: "pr"
 description: "Packages a feature that passed tests and security into clean commits and a reviewer-ready PR description; opens a draft PR only after human approval. Use last."
-model: "claude-haiku-5-5"
+model: "claude-sonnet-5-5"
 readonly: false
 ---
 <!-- Generated from .ai/ by .ai/tools/sync.py. Do not edit; edit .ai/ and run `make ai-sync`. -->

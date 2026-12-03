@@ -1,17 +1,30 @@
 {
+  // TypeScript settings. tsconfig.json accepts // comments (tsc and the editor both allow them).
   "compilerOptions": {
+    // Language level of the output that Vite/esbuild generates.
     "target": "ES2022",
+    // Built-in type definitions for the browser (DOM) and modern JS.
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    // Use ES module syntax (import/export) in the output.
     "module": "ESNext",
+    // Resolve imports the way Vite does, not the older Node rules.
     "moduleResolution": "bundler",
+    // Let you write JSX without importing React in every file.
     "jsx": "react-jsx",
+    // Strict type checking: catches many bugs at compile time.
     "strict": true,
+    // Report unused variables and parameters as errors.
     "noUnusedLocals": true,
     "noUnusedParameters": true,
+    // tsc only checks types. Vite (esbuild) writes the JavaScript, so tsc writes no files.
     "noEmit": true,
+    // Don't type-check the .d.ts files inside node_modules (faster, avoids noise).
     "skipLibCheck": true,
+    // Require each file to be valid on its own, as Vite compiles files one at a time.
     "isolatedModules": true,
+    // Types for Vite features such as import.meta.env and asset imports.
     "types": ["vite/client"]
   },
+  // Only check app source and the Vite config. Everything else is ignored.
   "include": ["src", "vite.config.ts"]
 }

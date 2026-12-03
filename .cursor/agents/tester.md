@@ -1,7 +1,7 @@
 ---
 name: "tester"
 description: "Writes and runs tests that prove the acceptance criteria, then reports PASS or FAIL. Use after implementation and after every fix."
-model: "claude-sonnet-5-5"
+model: "grok-4.7-high-fast"
 readonly: false
 ---
 <!-- Generated from .ai/ by .ai/tools/sync.py. Do not edit; edit .ai/ and run `make ai-sync`. -->

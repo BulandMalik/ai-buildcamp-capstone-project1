@@ -1,7 +1,7 @@
 ---
 name: "security"
 description: "Scans the change for vulnerabilities, leaked secrets and vulnerable dependencies, and reviews the diff for security flaws. Use after tests pass."
-model: "claude-sonnet-5-5"
+model: "gpt-5.6-sol-medium"
 readonly: false
 ---
 <!-- Generated from .ai/ by .ai/tools/sync.py. Do not edit; edit .ai/ and run `make ai-sync`. -->
