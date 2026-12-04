@@ -1,7 +1,8 @@
 # Migrations
 
-Numbered plain-SQL files, applied in order by the API at startup (build-plan phase 1
-adds the runner and `0001_documents_jobs.sql`). Rules:
+Numbered plain-SQL files, applied in order at startup by the API and by the worker
+(`bootstrap/migrations.py`, serialized with a Postgres advisory lock). Applied so far:
+`0001_documents_jobs.sql`. Rules:
 
 - One change per file: `NNNN_short_name.sql`, never edit a file after it is merged.
 - Write forward-only, idempotent-where-possible SQL (`IF NOT EXISTS`).

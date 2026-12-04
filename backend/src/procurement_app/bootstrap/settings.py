@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 from pathlib import Path
-from typing import Self
+from typing import Annotated, Self
 
 from pydantic import Field, PostgresDsn, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -57,6 +57,9 @@ class Settings(BaseSettings):
         default=PostgresDsn("postgresql://procurement:procurement@localhost:5432/procurement"),
     )
     blob_dir: Path = Path("./data/blobs")
+    # Numbered SQL files applied at startup. Relative to backend/ in local development;
+    # docker-compose sets /app/db/migrations in the images.
+    migrations_dir: Path = Path("../db/migrations")
 
     # --- Models. `llm_provider` serves chat + vision + figure enrichment;
     # embeddings can use a different provider.
@@ -91,6 +94,12 @@ class Settings(BaseSettings):
     max_upload_mb: int = Field(default=100, gt=0)
     max_pages: int = Field(default=1000, gt=0)
     parse_timeout_s: int = Field(default=1200, gt=0)
+    # Worker and job queue (build-plan phase 1).
+    worker_poll_interval_s: float = Field(default=2.0, gt=0)
+    job_max_attempts: int = Field(default=2, ge=1)
+    # A `running` job older than this is treated as abandoned and claimed again.
+    # None means parse_timeout_s + 300 (see `stale_after_s`).
+    job_stale_after_s: int | None = Field(default=None, gt=0)
     ocr_mode: OcrMode = OcrMode.AUTO
     ocr_engine: OcrEngine = OcrEngine.RAPIDOCR
     azure_document_intelligence_endpoint: str | None = None
@@ -117,6 +126,20 @@ class Settings(BaseSettings):
 
     region_render_dpi: int = Field(default=220, ge=72, le=600)
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
+    # `Host` names the API answers to (DNS-rebinding guard). localhost and 127.0.0.1 always
+    # work; add the name or IP you open the app with. "*.example.com" is allowed, "*" is not.
+    allowed_hosts: list[Annotated[str, Field(pattern=r"^(\*\.)?[A-Za-z0-9.-]+$")]] = Field(
+        default_factory=lambda: ["localhost", "127.0.0.1"]
+    )
+
+    @property
+    def stale_after_s(self) -> int:
+        """Seconds after which a `running` job counts as abandoned."""
+        return self.job_stale_after_s or self.parse_timeout_s + 300
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return self.max_upload_mb * 1024 * 1024
 
     @model_validator(mode="after")
     def _check(self) -> Self:
