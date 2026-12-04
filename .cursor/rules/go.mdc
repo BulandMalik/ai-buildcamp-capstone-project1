@@ -1,0 +1,10 @@
+---
+description: Go conventions for this service
+globs: ["**/*.go"]
+alwaysApply: false
+---
+- Return and wrap errors with `%w`; no `panic` in request paths.
+- `context.Context` is the first parameter for I/O; respect cancellation.
+- Parameterized SQL only (`$1`, `$2`); never build queries with string concatenation.
+- Small consumer-side interfaces; inject dependencies via constructors; no package-level mutable state.
+- Table-driven tests with `t.Run`; use `httptest` for handlers.

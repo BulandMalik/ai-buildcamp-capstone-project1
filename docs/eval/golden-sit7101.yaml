@@ -1,0 +1,45 @@
+# Golden questions for the SiT7101 Rev 1.0 datasheet (16 pages).
+# Source: https://www.sitime.com/datasheet/SiT7101
+# Page numbers come from one parse of Rev 1.0; check them against your copy once.
+# `expect` is matched as a substring of the answer (case-insensitive, spaces ignored).
+document: sit7101.pdf
+questions:
+  - q: What is the maximum supply voltage VDD?
+    expect: ["3.47"]
+    pages: [5]
+  - q: What is the maximum start-up time?
+    expect: ["10 ms"]
+    pages: [4]
+  - q: In the ordering code, what frequency stability does the letter V mean?
+    expect: ["3 ppb"]
+    pages: [2]
+  - q: What is the maximum operating junction temperature at 95°C ambient?
+    expect: ["115"]
+    pages: [7]
+  - q: Which decoupling capacitors are recommended on VDD?
+    expect: ["0.01", "1", "10"]
+    pages: [8]
+  - q: What is the RMS phase jitter at 100 MHz and over what integration bandwidth?
+    expect: ["100 fs", "12 kHz", "20 MHz"]
+    pages: [6]
+  - q: How many reflow cycles are allowed?
+    expect: ["2"]
+    pages: [13]
+  - q: Which pin is the clock output?
+    expect: ["6"]
+    pages: [1, 8]
+  - q: What is the typical steady-state power consumption at 10 MHz?
+    expect: ["420"]
+    pages: [5]
+  - q: What is the 12-hour holdover mean time error at constant temperature?
+    expect: ["1.90"]
+    pages: [4]
+  - q: What is the I2C bus speed limit when SDA capacitance is below 20 pF?
+    expect: ["1000"]
+    pages: [5]
+  - q: What is the moisture sensitivity level?
+    expect: ["MSL3"]
+    pages: [7, 13]
+  # Must answer "not found": the datasheet has no such information.
+  - q: What is the price of the SiT7101 in 1k quantities?
+    expect_not_found: true

@@ -1,0 +1,7 @@
+# Add-on: NVIDIA GPU for Ollama. List it after compose.ollama.yml.
+services:
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]

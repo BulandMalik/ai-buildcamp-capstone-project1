@@ -1,0 +1,24 @@
+# AI pipeline artifacts
+.ai/security-raw/
+coverage.out
+.coverage
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# App
+.env
+.setup-state
+data/
+backend/tests/fixtures/*.pdf
+
+# Frontend
+frontend/node_modules/
+frontend/dist/

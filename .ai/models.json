@@ -1,0 +1,31 @@
+{
+  "_comment": "Per-tool model choice for each agent. Edit here, then run `make ai-sync`. Model IDs change often: check each tool's model picker for exact names. Use \"inherit\" to use whatever model the chat is on. For Codex, leave model empty to inherit the session model.",
+  "cursor": {
+    "planner":     { "model": "claude-opus-5-5" },
+    "implementer": { "model": "claude-fable-5-2" },
+    "tester":      { "model": "grok-4.7-high-fast" },
+    "security":    { "model": "gpt-5.6-sol-medium" },
+    "pr":          { "model": "claude-sonnet-5-5" }
+  },
+  "claude": {
+    "planner":     { "model": "opus",   "effort": "high" },
+    "implementer": { "model": "fable",  "effort": "high" },
+    "tester":      { "model": "sonnet", "effort": "medium" },
+    "security":    { "model": "sonnet", "effort": "high" },
+    "pr":          { "model": "haiku",  "effort": "low" }
+  },
+  "vscode": {
+    "planner":     { "model": "Claude Opus 5.5 (copilot)" },
+    "implementer": { "model": "Claude Fable 5.2 (copilot)" },
+    "tester":      { "model": "Claude Sonnet 5.5 (copilot)" },
+    "security":    { "model": "Claude Sonnet 5.5 (copilot)" },
+    "pr":          { "model": "Claude Haiku 5.5 (copilot)" }
+  },
+  "codex": {
+    "planner":     { "model": "", "effort": "high" },
+    "implementer": { "model": "", "effort": "xhigh" },
+    "tester":      { "model": "", "effort": "medium" },
+    "security":    { "model": "", "effort": "high" },
+    "pr":          { "model": "", "effort": "low" }
+  }
+}

@@ -1,0 +1,11 @@
+---
+description: Hexagonal + DDD-lite rules for procurement-app
+globs: ["backend/src/**/*.py", "backend/tests/**/*.py"]
+alwaysApply: false
+---
+- Bounded contexts: `library`, `qa`, `diagram` (+ tiny `shared/kernel.py`). Contexts never import each other or `bootstrap`; `bootstrap/container.py` wires library's published use cases into qa/diagram ports.
+- Inside a context: `domain` (stdlib + shared) <- `application` (use cases + Protocol ports) <- `adapters/inbound|outbound` <- `bootstrap`.
+- New external system = Protocol in `<context>/application/ports.py` + adapter in `<context>/adapters/outbound/<tech>/` + fake in `backend/tests/fakes.py`.
+- Change `Document` status only via its lifecycle methods; repositories save the whole aggregate.
+- BBoxes are normalized [0,1], top-left origin; convert inside adapters.
+- Read `docs/architecture.md` section 3 before adding a context, port or aggregate.

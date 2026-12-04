@@ -1,0 +1,12 @@
+---
+description: Python conventions for this app
+globs: ["**/*.py"]
+alwaysApply: false
+---
+- Type hints on public functions; keep `ruff` and `mypy` clean.
+- Validate request data at the boundary (Pydantic or framework forms/serializers).
+- ORM or parameterized SQL only; never build SQL with f-strings.
+- No `eval`/`exec`, `pickle` on untrusted data, `shell=True`, or unsafe `yaml.load`.
+- `secrets` for tokens; timeouts on every HTTP/DB call; no secrets in logs.
+- Small `Protocol` interfaces at boundaries; inject dependencies, avoid module globals.
+- Tests: pytest, `parametrize`, fixtures in `conftest.py`, fakes over deep mocks.

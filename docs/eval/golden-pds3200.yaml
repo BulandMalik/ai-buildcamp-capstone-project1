@@ -1,0 +1,87 @@
+# PDS3200 (Diodes Inc.) 3 A, 200 V Schottky rectifier. DS30470 Rev. 20-2, April 2018, 5 pages.
+# Fixture: backend/tests/fixtures/pds3200.pdf. Word-generated PDF, born-digital.
+# What this set tests: a merged cell that applies one value to three symbols
+# (VRRM/VRWM/VR = 200 V), multi-row parameters whose label sits in the middle row
+# (Forward Voltage, Reverse Leakage), footnote-dependent values (RθJA per Note 6/7/8),
+# dimension tables inside package drawings, and figure-only content.
+document: pds3200.pdf
+revision: "DS30470 Rev. 20-2 (April 2018)"
+questions:
+  - id: pds-vrrm
+    q: What is the peak repetitive reverse voltage VRRM?
+    expect: ["200"]
+    pages: [2]
+    tests: merged cell shared by VRRM, VRWM and VR
+  - id: pds-vr-dc
+    q: What is the DC blocking voltage?
+    expect: ["200"]
+    pages: [2]
+    tests: same merged cell, asked by a different symbol
+  - id: pds-io
+    q: What is the average rectified output current?
+    expect: ["3 A"]
+    pages: [2]
+  - id: pds-ifsm
+    q: What is the non-repetitive peak forward surge current and its test condition?
+    expect: ["180", "8.3"]
+    pages: [2]
+  - id: pds-vf-3a-25
+    q: What is the maximum forward voltage at IF = 3 A and 25°C?
+    expect: ["0.78"]
+    pages: [2]
+    tests: multi-row parameter, label in the middle row
+  - id: pds-vf-6a-125
+    q: What is the typical forward voltage at 6 A and 125°C?
+    expect: ["0.66"]
+    pages: [2]
+  - id: pds-ir-125
+    q: What is the maximum reverse leakage current at 125°C and 200 V?
+    expect: ["4.5", "mA"]
+    pages: [2]
+  - id: pds-rthja-note8
+    q: What is the junction-to-ambient thermal resistance with the large cathode pad (9.4 mm x 7.2 mm) on polyimide PCB?
+    expect: ["45"]
+    pages: [2]
+    tests: value selected through footnote 8
+  - id: pds-rthjs
+    q: What is the thermal resistance from junction to soldering point?
+    expect: ["2.0"]
+    pages: [2]
+  - id: pds-tj
+    q: What is the operating temperature range?
+    expect: ["-65", "150"]
+    pages: [2]
+  - id: pds-automotive-pn
+    q: Which part number is the automotive-qualified version?
+    expect: ["PDS3200Q-13"]
+    pages: [1]
+  - id: pds-reel
+    q: How many units are on a reel?
+    expect: ["5,000"]
+    pages: [1]
+  - id: pds-marking
+    q: What is the product marking code on the package?
+    expect: ["S3200"]
+    pages: [1]
+  - id: pds-msl
+    q: What is the moisture sensitivity level?
+    expect: ["Level 1"]
+    pages: [1]
+  - id: pds-pkg-height
+    q: What is the maximum package height (dimension A) of the PowerDI5 package?
+    expect: ["1.15"]
+    pages: [4]
+    tests: dimension table inside a package drawing
+  - id: pds-pad-x1
+    q: In the suggested pad layout, what is dimension X1?
+    expect: ["4.860"]
+    pages: [4]
+  - id: pds-fig-derating
+    q: What does Figure 6 show?
+    expect: ["derating", "ambient temperature"]
+    pages: [3]
+    figure: true
+    tests: figure-only content; needs figure enrichment, answer marked approximate
+  - id: pds-not-found-trr
+    q: What is the reverse recovery time trr?
+    expect_not_found: true

@@ -1,0 +1,26 @@
+# Files Cursor must not index or send to AI models (gitignore syntax).
+# Best-effort: also keep real secrets out of the repo folder where you can.
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+**/credentials*.json
+.aws/
+.azure/
+
+# Uploaded datasheets, database dumps and runtime data (may be under NDA)
+data/
+backups/
+*.dump
+*.sql.gz
+backend/tests/fixtures/*.pdf
+**/tests/fixtures/*.pdf
+
+# Scanner output can contain (redacted) secret matches
+.ai/security-raw/
