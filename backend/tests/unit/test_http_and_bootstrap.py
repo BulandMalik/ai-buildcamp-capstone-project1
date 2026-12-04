@@ -19,7 +19,7 @@ from procurement_app.bootstrap.settings import (
 @pytest.fixture
 def client() -> TestClient:
     settings = Settings(_env_file=None)
-    return TestClient(create_app(build_container(settings)))
+    return TestClient(create_app(build_container(settings)), base_url="http://localhost")
 
 
 def test_health_returns_ok_and_version(client: TestClient) -> None:
@@ -30,6 +30,28 @@ def test_health_returns_ok_and_version(client: TestClient) -> None:
 
 def test_unknown_route_is_404(client: TestClient) -> None:
     assert client.get("/api/nope").status_code == 404
+
+
+def test_api_serves_only_the_configured_host_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings(_env_file=None).allowed_hosts == ["localhost", "127.0.0.1"]
+    monkeypatch.setenv("PROCUREMENT_ALLOWED_HOSTS", '["procurement.lan", "*.home.arpa"]')
+    client = TestClient(create_app(build_container(Settings(_env_file=None))))
+
+    def status(host: str) -> int:
+        return client.get("/api/health", headers={"Host": host}).status_code
+
+    assert status("procurement.lan:8080") == 200 and status("nas.home.arpa") == 200
+    assert status("localhost") == 200 and status("127.0.0.1:8000") == 200  # always served
+    assert status("evil.example") == 400 and status("testserver") == 400
+
+
+@pytest.mark.parametrize("hosts", ['["*"]', '[""]', '["evil.example/x"]', '["a b"]'])
+def test_allowed_hosts_reject_wildcards_and_junk(
+    monkeypatch: pytest.MonkeyPatch, hosts: str
+) -> None:
+    monkeypatch.setenv("PROCUREMENT_ALLOWED_HOSTS", hosts)
+    with pytest.raises(ValidationError, match="allowed_hosts"):
+        Settings(_env_file=None)
 
 
 def test_settings_defaults() -> None:

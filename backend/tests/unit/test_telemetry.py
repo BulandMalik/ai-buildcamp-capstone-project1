@@ -170,7 +170,7 @@ def _app(t: RecordingTelemetry) -> TestClient:
         raise RuntimeError("x")
 
     app = create_http_app(cors_origins=[], routers=(router,), telemetry=t)
-    return TestClient(app, raise_server_exceptions=False)
+    return TestClient(app, base_url="http://localhost", raise_server_exceptions=False)
 
 
 def test_middleware_propagates_and_returns_app_tid() -> None:
