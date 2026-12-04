@@ -19,6 +19,7 @@ x-app: &app
   environment:
     PROCUREMENT_DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
     PROCUREMENT_BLOB_DIR: /data/blobs
+    PROCUREMENT_MIGRATIONS_DIR: /app/db/migrations
   volumes: [blobs:/data/blobs]
   extra_hosts: ["host.docker.internal:host-gateway"]
   restart: unless-stopped
@@ -52,8 +53,6 @@ services:
   worker:
     <<: *app
     build: { context: ., dockerfile: backend/Dockerfile, target: worker }
-    # Phase 1 adds the worker entry point; remove this profile then.
-    profiles: ["pipeline"]
     depends_on:
       db: { condition: service_healthy }
     mem_limit: 12g

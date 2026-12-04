@@ -1,6 +1,7 @@
 # Codebase guide: what each file in frontend/, backend/ and db/ does
 
-Status: phase 0 scaffold (2026-12-02). Files marked **(phase N)** are placeholders that
+Status: phase 1 done (2026-12-02): upload, registry, blob storage, job queue, worker skeleton.
+Files marked **(phase N)** are placeholders that
 the build plan fills in. Design reasons live in `docs/architecture.md`; this guide
 says *where things are*. Keep it current when a phase adds files.
 
@@ -82,12 +83,22 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 
 | File | What it does |
 |------|--------------|
-| `domain/models.py` | `Document` aggregate with its lifecycle (queued → parsing → indexing → ready, or failed) and the rules for each step; `Element` (a parsed piece: text, table, figure); `Chunk`; `FigureDescription` (vision-model text, marked approximate) |
+| `domain/upload.py` | Upload rules with no I/O: `check_pdf_bytes` (empty, size, `%PDF-` magic bytes), `display_filename` (basename only, safe to show), and the rejection errors (`NotAPdfError`, `FileTooLargeError`, `EncryptedPdfError`, `TooManyPagesError`, `CorruptPdfError`) |
+| `domain/models.py` | `Document` aggregate with its lifecycle (queued → parsing → indexing → ready, or failed) and the rules for each step (it also carries the upload's `created_app_tid` and `page_count`); `Element` (a parsed piece: text, table, figure); `Chunk`; `FigureDescription` (vision-model text, marked approximate) |
 | `domain/retrieval.py` | `reciprocal_rank_fusion()`: merges the vector and keyword rankings into one list |
-| `application/ports.py` | Interfaces the library needs: parser, embedder, image describer, page renderer, document and chunk repositories, vector index, keyword index, job queue, blob store |
+| `application/ports.py` | Interfaces the library needs: parser, embedder, image describer, page renderer, PDF inspector, document and chunk repositories, vector index, keyword index, job queue (`ClaimedJob` carries the upload's app_tid), blob store |
+| `application/documents.py` | Registry use cases: `UploadDocument` (validate, SHA-256 dedupe, blob, row, job; cleans up after a failure; records `documents.uploads`), `ListDocuments`, `GetDocument`, `GetDocumentFile`, `DeleteDocument` |
+| `application/ingestion.py` | `ProcessNextJob`: claims one job, binds its app_tid, walks the document to `ready` (the real parsing arrives in phases 2 and 3), retries once, gives up on jobs whose worker died on every attempt, records `jobs`. `documents.error` only gets fixed user-safe messages; exception text goes to the log and `jobs.last_error` |
 | `application/published.py` | What other contexts may call: `SearchPassages` (hybrid search over ready documents, records search KPIs) and `DocumentFiles` (path of a document's PDF) |
-| `adapters/inbound/` | **(phase 1)** upload/list/delete routes and the worker loop |
-| `adapters/outbound/` | **(phases 1 to 3, 7)** Postgres repositories, pgvector and later Milvus index, Postgres full-text search, Docling parser, OCR engines, pypdfium2 renderer, OpenAI-compatible embedder and image describer |
+| `adapters/inbound/http.py` | `POST/GET/DELETE /api/documents`, `GET /api/documents/{id}` and `/file`; maps rejections to 400/413 and unknown ids to 404 |
+| `adapters/inbound/worker.py` | `run_worker`: polls for jobs until a stop event is set |
+| `adapters/outbound/local/blob_store.py` | `LocalBlobStore`: PDFs on disk under `documents/<id>.pdf`, atomic writes, rejects keys that escape the root |
+| `adapters/outbound/pdfium/inspector.py` | `PdfiumInspector`: page count and encryption flag; corrupt or password-protected files raise the rejection errors |
+| `adapters/outbound/pdfium/lock.py` | `PDFIUM_LOCK`: PDFium is not thread-safe, so every pypdfium2 call in the process holds this one lock |
+| `adapters/outbound/postgres/sql.py` | `sql()`: the only way SQL reaches psycopg; prefixes the `app_tid` comment |
+| `adapters/outbound/postgres/documents.py` | `PgDocumentRepository`: whole-aggregate upsert, lookups, delete; a duplicate SHA-256 becomes `DuplicateDocumentError` |
+| `adapters/outbound/postgres/job_queue.py` | `PgJobQueue`: enqueue, `FOR UPDATE SKIP LOCKED` claim (also reclaims abandoned jobs that have attempts left), `fail_abandoned` (abandoned jobs with no attempts left), complete, fail |
+| `adapters/outbound/` (later) | **(phases 2 to 3, 7)** pgvector and later Milvus index, Postgres full-text search, Docling parser, OCR engines, pypdfium2 renderer, OpenAI-compatible embedder and image describer |
 
 #### qa/ (the assistant: questions, answers, citations)
 
@@ -118,9 +129,11 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 | `chat_models.py` | Builds the LangChain chat model for the assistant from those endpoints |
 | `observability.py` | `TraceCallbacks`: per-question Langfuse handler with trace id = app_tid; `redact_secrets()` strips keys from traces |
 | `telemetry.py` | JSON logging (every line carries the app_tid), `JsonLogTelemetry` (KPIs as log lines; replaced by OpenTelemetry in phase 11), `ModelKpiCallback` (counts model calls, failures, duration, tokens) |
-| `http.py` | Builds the FastAPI app: app_tid middleware, HTTP KPIs, CORS, `/api/health`, and the routers of each context |
-| `container.py` | Composition root: creates adapters from settings and passes one context's published use cases into another's ports |
-| `main.py` | Entry point: `uvicorn ... main:create_app --factory`; **(phase 1)** adds the worker entry point |
+| `http.py` | Builds the FastAPI app: app_tid middleware, HTTP KPIs, CORS, `/api/health`, and the routers of each context. Guards for a login-less local app: `TrustedHostMiddleware` (localhost, 127.0.0.1 and `allowed_hosts`; DNS rebinding) and a 403 for state-changing requests started by another website (`Sec-Fetch-Site`/`Origin`) |
+| `container.py` | Composition root: creates adapters from settings (the Postgres pool is built closed, so building never connects) and passes one context's published use cases into another's ports |
+| `migrations.py` | `run_migrations`: applies new `db/migrations/NNNN_*.sql` files under a Postgres advisory lock, each in its own transaction, recorded in `schema_migrations` |
+| `main.py` | API entry point: `uvicorn ... main:create_app --factory`; its lifespan runs the migrations and opens the pool |
+| `worker.py` | Worker entry point: `python -m procurement_app.bootstrap.worker`; runs the migrations, polls for jobs, stops cleanly on SIGTERM |
 
 #### evaluation/ (tooling for `make eval`, not a context)
 
@@ -134,12 +147,21 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 | File | What it does |
 |------|--------------|
 | `conftest.py` | Shared fixtures; makes every test run with local Ollama settings and **never read your real `.env`** |
-| `fakes.py` | In-memory fake for every port (repositories, indexes, models, telemetry...), with checks that each still matches its interface. Unit tests use these instead of mocks |
+| `fakes.py` | In-memory fake for every port (repositories, indexes, models, job queue, PDF inspector, telemetry...), with checks that each still matches its interface. Unit tests use these instead of mocks |
+| `pdfs.py` | Builds tiny PDFs in code for tests (valid, many pages, encrypted); the private datasheet fixtures are never used |
 | `scripted_llm.py` | A fake LangChain chat model that replays scripted replies and tool calls, to test the LangGraph graph without a real model |
 | `architecture/test_layers.py` | Enforces the architecture: contexts never import each other, domain and application stay free of frameworks, every context has the hexagonal layout |
 | `architecture/test_context_contracts.py` | Checks that library's published use cases fit the ports that qa and diagram declare |
 | `unit/test_shared_kernel.py` | `BBox`, `Provenance`, `Passage` validation |
 | `unit/library/test_document_lifecycle.py` | Allowed and forbidden document state changes |
+| `unit/library/test_upload_rules.py` | Magic bytes, size, safe display names, and the new `Document` fields |
+| `unit/library/test_upload.py` | `UploadDocument` and the other registry use cases with fakes: accepted, duplicate, race, rejections, cleanup, KPIs |
+| `unit/library/test_ingestion.py` | `ProcessNextJob`: lifecycle, app_tid binding, retry then failure, crash recovery, KPIs |
+| `unit/library/test_documents_api.py` | The HTTP routes with fake-backed use cases, real pdfium and a real blob folder |
+| `unit/library/test_local_blob_store.py`, `test_pdfium_inspector.py`, `test_worker_loop.py` | The local blob adapter (including path escapes), the pdfium adapter, and the worker loop |
+| `unit/library/test_sql_comment_usage.py` | Reads the source to prove every SQL statement goes through `sql()` (the app_tid comment) |
+| `unit/test_wiring.py` | Container, API lifespan and worker entry point, with no database |
+| `integration/` | Real Postgres (`make dev-db`, then `make test-integration`): migration runner, Postgres adapters, `SKIP LOCKED` with two workers, the whole app over HTTP. Uses a throwaway schema, never the dev tables |
 | `unit/library/test_published.py` | Hybrid search (fusion, only ready documents, approximate figures, KPIs) and `DocumentFiles` |
 | `unit/library/test_retrieval_and_figures.py` | Rank fusion and figure-description text |
 | `unit/qa/test_citations.py` | Citation markers kept or dropped |
@@ -163,7 +185,8 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 | `README.md` | What lives here and when each part runs |
 | `.env.example` | Postgres server options (initdb arguments, time zone). Credentials are in the root `.env` |
 | `init/00-extensions.sql` | Enables the `vector` (pgvector) extension; runs once, when the database volume is first created |
-| `migrations/README.md` | Rules for schema migrations. **(phase 1)** adds `0001_documents_jobs.sql`; the API applies new files at startup |
+| `migrations/README.md` | Rules for schema migrations; the API and the worker apply new files at startup |
+| `migrations/0001_documents_jobs.sql` | The `documents` and `jobs` tables (statuses, `app_tid` columns, unique SHA-256, cascade delete, queued-job index) |
 
 The database itself runs in the `db` container (`pgvector/pgvector:pg17`); its data
 lives in the `pgdata` Docker volume, not in this folder.
@@ -174,7 +197,7 @@ lives in the `pgdata` Docker volume, not in this folder.
 
 | File | What it does |
 |------|--------------|
-| `docker-compose.yml` | Core stack: `db`, `api`, `worker` (from phase 1), `web` |
+| `docker-compose.yml` | Core stack: `db`, `api`, `worker`, `web` (the worker runs the job loop since phase 1) |
 | `compose.*.yml` | Optional add-ons: Langfuse, Ollama, GPU (Milvus in phase 7, monitoring in phase 11) |
 | `.env.example` | Compose settings and values shared by several services |
 | `Makefile` | Every command: `setup`, `unsetup`, `up`, `up-all`, `ai-test`, `ai-security`, `dev-*`, `eval` |

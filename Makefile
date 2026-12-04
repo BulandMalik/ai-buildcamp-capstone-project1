@@ -33,7 +33,7 @@ up: secrets   ## Start the files listed in COMPOSE_FILE (default: db, api, web)
 	$(COMPOSE) up -d --build
 
 up-all: secrets ## Core stack + worker + Langfuse (ignores COMPOSE_FILE)
-	COMPOSE_FILE=docker-compose.yml:compose.observability.yml $(COMPOSE) --profile pipeline up -d --build
+	COMPOSE_FILE=docker-compose.yml:compose.observability.yml $(COMPOSE) up -d --build
 
 down:         ## Stop the stack (volumes are kept)
 	$(COMPOSE) down

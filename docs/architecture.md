@@ -768,7 +768,7 @@ on `127.0.0.1`.
 
 | File | Services | When | Notes |
 |------|----------|------|-------|
-| `docker-compose.yml` (core) | `db` (`pgvector/pgvector:pg17`), `api`, `worker`, `web` | always | `worker` joins in phase 1 (until then it sits behind the `pipeline` profile); `api` is FastAPI + pypdfium2, no PyTorch; `worker` is Docling + PyTorch with models baked in at build time; `web` is nginx serving the app and proxying `/api` (SSE buffering off, 100 MB uploads) |
+| `docker-compose.yml` (core) | `db` (`pgvector/pgvector:pg17`), `api`, `worker`, `web` | always | `worker` runs the job loop from phase 1 (no profile); `api` is FastAPI + pypdfium2, no PyTorch; `worker` is Docling + PyTorch with models baked in at build time; `web` is nginx serving the app and proxying `/api` (SSE buffering off, 100 MB uploads) |
 | `compose.observability.yml` | `langfuse-web`, `langfuse-worker`, `langfuse-db`, `langfuse-clickhouse`, `langfuse-redis`, `langfuse-minio` | from phase 4 (evals), optional | UI on `127.0.0.1:3000`; telemetry off; org, project, API keys and admin user created on first start from `.env`; own stores, separate from app data; about 3 to 4 GB RAM |
 | `compose.ollama.yml` | `ollama` | only for local models | off by default because Azure OpenAI is the default |
 | `compose.gpu.yml`, `compose.ollama-gpu.yml` | GPU reservations for `worker`, `ollama` | only with an NVIDIA GPU | needs nvidia-container-toolkit |
