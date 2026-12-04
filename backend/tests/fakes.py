@@ -11,7 +11,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from procurement_app.diagram.application import ports as diagram_ports
 from procurement_app.library.application import ports as library_ports
@@ -71,6 +71,9 @@ class FakeDocumentRepository:
     docs: dict[UUID, Document] = field(default_factory=dict)
 
     def save(self, document: Document) -> None:
+        other = self.find_by_sha256(document.sha256)
+        if other is not None and other.id != document.id:
+            raise library_ports.DuplicateDocumentError(document.sha256)
         self.docs[document.id] = document
 
     def get(self, document_id: UUID) -> Document | None:
@@ -170,18 +173,83 @@ class FakeImageDescriber:
 
 
 @dataclass
+class FakeJob:
+    job_id: UUID
+    document_id: UUID
+    app_tid: str
+    status: str = "queued"  # queued | running | done | failed
+    attempts: int = 0
+    last_error: str | None = None
+    stale: bool = False  # `running` past stale_after_s: its worker died
+
+
+def _claimed(job: FakeJob) -> library_ports.ClaimedJob:
+    return library_ports.ClaimedJob(job.job_id, job.document_id, job.app_tid, job.attempts)
+
+
+@dataclass
 class FakeJobQueue:
-    pending: list[UUID] = field(default_factory=list)
-    done: dict[UUID, str | None] = field(default_factory=dict)
+    """Same observable behaviour as PgJobQueue: FIFO claims, attempts counted per claim.
 
-    def enqueue(self, document_id: UUID) -> None:
-        self.pending.append(document_id)
+    Set `stale=True` on a `running` job to simulate a worker that died while holding it.
+    """
 
-    def claim_next(self) -> UUID | None:
-        return self.pending.pop(0) if self.pending else None
+    jobs: list[FakeJob] = field(default_factory=list)
+    max_attempts: int = 2
 
-    def complete(self, document_id: UUID, *, error: str | None = None) -> None:
-        self.done[document_id] = error
+    def enqueue(self, document_id: UUID, app_tid: str) -> None:
+        self.jobs.append(FakeJob(uuid4(), document_id, app_tid))
+
+    def _abandoned(self, job: FakeJob) -> bool:
+        return job.status == "running" and job.stale
+
+    def claim_next(self) -> library_ports.ClaimedJob | None:
+        job = next(
+            (
+                j
+                for j in self.jobs
+                if j.status == "queued" or (self._abandoned(j) and j.attempts < self.max_attempts)
+            ),
+            None,
+        )
+        if job is None:
+            return None
+        job.status, job.attempts, job.stale = "running", job.attempts + 1, False
+        return _claimed(job)
+
+    def fail_abandoned(self, error: str) -> list[library_ports.ClaimedJob]:
+        given_up = [j for j in self.jobs if self._abandoned(j) and j.attempts >= self.max_attempts]
+        for job in given_up:
+            job.status, job.last_error, job.stale = "failed", error, False
+        return [_claimed(j) for j in given_up]
+
+    def _get(self, job_id: UUID) -> FakeJob:
+        return next(j for j in self.jobs if j.job_id == job_id)
+
+    def complete(self, job_id: UUID) -> None:
+        self._get(job_id).status = "done"
+
+    def fail(self, job_id: UUID, error: str, *, retry: bool) -> None:
+        job = self._get(job_id)
+        job.status, job.last_error = ("queued" if retry else "failed"), error
+
+    def of(self, document_id: UUID) -> list[FakeJob]:
+        return [j for j in self.jobs if j.document_id == document_id]
+
+
+@dataclass
+class FakePdfInspector:
+    """Returns `info`, or raises `error` (a rejection such as CorruptPdfError) when set."""
+
+    info: library_ports.PdfInfo = field(default_factory=lambda: library_ports.PdfInfo(3))
+    error: Exception | None = None
+    calls: int = 0
+
+    def inspect(self, data: bytes) -> library_ports.PdfInfo:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.info
 
 
 @dataclass
@@ -288,6 +356,7 @@ _l4k: library_ports.KeywordIndex = FakeKeywordIndex()
 _l7: library_ports.ImageDescriber = FakeImageDescriber()
 _l8: library_ports.PageImageRenderer = FakePageRenderer()
 _l5: library_ports.JobQueue = FakeJobQueue()
+_l9: library_ports.PdfInspector = FakePdfInspector()
 _l6: library_ports.BlobStore = FakeBlobStore(root=_tmp)
 _q1: qa_ports.PassageSearch = FakePassageSearch()
 _q2: qa_ports.ChatModel = FakeChatModel()

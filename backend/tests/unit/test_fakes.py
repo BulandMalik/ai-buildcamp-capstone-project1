@@ -25,6 +25,7 @@ from tests.fakes import (
     FakePageRenderer,
     FakeParser,
     FakePassageSearch,
+    FakePdfInspector,
     FakeVectorIndex,
     FakeVisionModel,
 )
@@ -56,10 +57,38 @@ def test_library_fakes(new_document: Document, tmp_path: Path) -> None:
 
     q = FakeJobQueue()
     d = uuid4()
-    q.enqueue(d)
-    assert q.claim_next() == d and q.claim_next() is None
-    q.complete(d)
-    assert q.done == {d: None}
+    q.enqueue(d, "a" * 32)
+    job = q.claim_next()
+    assert job is not None and job.document_id == d and job.app_tid == "a" * 32
+    assert job.attempts == 1 and q.claim_next() is None
+    q.fail(job.job_id, "boom", retry=True)
+    again = q.claim_next()
+    assert again is not None and again.attempts == 2 and again.job_id == job.job_id
+    q.fail(again.job_id, "boom", retry=False)
+    assert q.claim_next() is None and q.of(d)[0].status == "failed"
+    q.enqueue(uuid4(), "b" * 32)
+    second = q.claim_next()
+    assert second is not None
+    q.complete(second.job_id)
+    assert q.jobs[-1].status == "done"
+
+    crashed = FakeJobQueue(max_attempts=2)
+    crashed.enqueue(d, "c" * 32)
+    assert crashed.claim_next() is not None
+    crashed.jobs[0].stale = True  # its worker died
+    assert crashed.fail_abandoned("stopped") == []  # one attempt left
+    reclaimed = crashed.claim_next()
+    assert reclaimed is not None and reclaimed.attempts == 2
+    crashed.jobs[0].stale = True
+    assert crashed.claim_next() is None
+    [given_up] = crashed.fail_abandoned("stopped")
+    assert given_up == reclaimed and crashed.jobs[0].status == "failed"
+    assert crashed.jobs[0].last_error == "stopped" and crashed.fail_abandoned("x") == []
+
+    inspector = FakePdfInspector(error=ValueError("bad"))
+    with pytest.raises(ValueError, match="bad"):
+        inspector.inspect(b"")
+    assert FakePdfInspector().inspect(b"").page_count == 3
 
     assert FakeParser(ParsedDocument(1, ())).parse(tmp_path).page_count == 1
     blobs = FakeBlobStore(root=tmp_path)

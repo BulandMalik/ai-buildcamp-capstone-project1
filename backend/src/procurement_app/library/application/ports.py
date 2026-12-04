@@ -10,6 +10,7 @@ Fusion of the two rankings is a pure domain rule (`domain/retrieval.py`).
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Protocol
 from uuid import UUID
@@ -61,9 +62,16 @@ class PageImageRenderer(Protocol):
         ...
 
 
+class DuplicateDocumentError(Exception):
+    """`DocumentRepository.save` found another document with the same sha256."""
+
+
 class DocumentRepository(Protocol):
     def save(self, document: Document) -> None:
-        """Insert or update the whole aggregate."""
+        """Insert or update the whole aggregate.
+
+        Raises DuplicateDocumentError when a *different* document already has this sha256.
+        """
         ...
 
     def get(self, document_id: UUID) -> Document | None: ...
@@ -111,14 +119,53 @@ class KeywordIndex(Protocol):
     def search(self, text: str, document_ids: Sequence[UUID], limit: int) -> Ranked: ...
 
 
-class JobQueue(Protocol):
-    def enqueue(self, document_id: UUID) -> None: ...
+@dataclass(frozen=True, slots=True)
+class PdfInfo:
+    """What the inspector reads from the bytes. `encrypted` is true when the file has a
+    security handler, even if it opens without a password."""
 
-    def claim_next(self) -> UUID | None:
-        """Return the next document id to ingest, or None. Never hands one job out twice."""
+    page_count: int
+    encrypted: bool = False
+
+
+class PdfInspector(Protocol):
+    def inspect(self, data: bytes) -> PdfInfo:
+        """Page count and encryption flag.
+
+        Raises CorruptPdfError for bytes that are not a loadable PDF and EncryptedPdfError
+        for a file that cannot be opened without a password.
+        """
         ...
 
-    def complete(self, document_id: UUID, *, error: str | None = None) -> None: ...
+
+@dataclass(frozen=True, slots=True)
+class ClaimedJob:
+    job_id: UUID
+    document_id: UUID
+    app_tid: str | None  # the upload's id; the worker binds it while processing
+    attempts: int  # including this claim, so the first run has attempts == 1
+
+
+class JobQueue(Protocol):
+    def enqueue(self, document_id: UUID, app_tid: str) -> None: ...
+
+    def claim_next(self) -> ClaimedJob | None:
+        """The next queued (or abandoned `running`) job, or None. Two callers never
+        receive the same job. An abandoned job that already used all its attempts is never
+        handed out again; `fail_abandoned` takes it."""
+        ...
+
+    def fail_abandoned(self, error: str) -> list[ClaimedJob]:
+        """Mark abandoned `running` jobs that used all their attempts (their worker died
+        every time) as failed with `error`, and return them. Two callers never receive the
+        same job."""
+        ...
+
+    def complete(self, job_id: UUID) -> None: ...
+
+    def fail(self, job_id: UUID, error: str, *, retry: bool) -> None:
+        """Record the error; with `retry` the job becomes claimable again, else it is final."""
+        ...
 
 
 class BlobStore(Protocol):

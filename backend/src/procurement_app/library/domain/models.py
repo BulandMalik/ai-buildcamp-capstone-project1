@@ -8,6 +8,7 @@ from enum import StrEnum
 from uuid import UUID
 
 from procurement_app.shared.kernel import ContentSource, Provenance
+from procurement_app.shared.telemetry import is_valid_app_tid
 
 
 class DocumentStatus(StrEnum):
@@ -49,14 +50,36 @@ class Document:
     created_at: datetime
     page_count: int | None = None
     error: str | None = None
+    created_app_tid: str | None = None  # the upload's application transaction id
 
     @classmethod
-    def register(cls, document_id: UUID, filename: str, sha256: str, now: datetime) -> Document:
+    def register(
+        cls,
+        document_id: UUID,
+        filename: str,
+        sha256: str,
+        now: datetime,
+        *,
+        created_app_tid: str | None = None,
+        page_count: int | None = None,
+    ) -> Document:
         if not filename.strip():
             raise ValueError("filename must not be empty")
         if len(sha256) != 64:
             raise ValueError("sha256 must be a 64-character hex digest")
-        return cls(document_id, filename, sha256, DocumentStatus.QUEUED, now)
+        if created_app_tid is not None and not is_valid_app_tid(created_app_tid):
+            raise ValueError("created_app_tid must be 32 lowercase hex characters")
+        if page_count is not None and page_count < 1:
+            raise ValueError("page_count must be >= 1")
+        return cls(
+            document_id,
+            filename,
+            sha256,
+            DocumentStatus.QUEUED,
+            now,
+            page_count=page_count,
+            created_app_tid=created_app_tid,
+        )
 
     def _to(self, status: DocumentStatus, **changes: object) -> Document:
         if status not in _ALLOWED[self.status]:
