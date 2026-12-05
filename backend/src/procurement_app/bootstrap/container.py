@@ -17,6 +17,8 @@ context's published use case is handed to another context's port, e.g.:
 
 from __future__ import annotations
 
+import sys
+
 # Standard-library decorator that makes a plain class immutable and generates __init__,
 # __eq__ and __repr__ from its annotated fields.
 from dataclasses import dataclass
@@ -33,15 +35,20 @@ from procurement_app.bootstrap.settings import Settings
 from procurement_app.bootstrap.telemetry import JsonLogTelemetry
 
 # Library context: adapters and use cases wired together below.
+# The parser runs Docling in a child process; this module never imports Docling itself.
+from procurement_app.library.adapters.outbound.docling.isolated import IsolatedParser
+from procurement_app.library.adapters.outbound.docling.options import docling_options
 from procurement_app.library.adapters.outbound.local.blob_store import LocalBlobStore
 from procurement_app.library.adapters.outbound.pdfium.inspector import PdfiumInspector
 from procurement_app.library.adapters.outbound.postgres.documents import PgDocumentRepository
+from procurement_app.library.adapters.outbound.postgres.elements import PgElementRepository
 from procurement_app.library.adapters.outbound.postgres.job_queue import PgJobQueue
 from procurement_app.library.application.documents import (
     DeleteDocument,
     GetDocument,
     GetDocumentFile,
     ListDocuments,
+    ListElements,
     UploadDocument,
 )
 from procurement_app.library.application.ingestion import ProcessNextJob
@@ -60,6 +67,7 @@ class LibraryModule:
     get_document: GetDocument
     get_file: GetDocumentFile
     delete_document: DeleteDocument
+    list_elements: ListElements
     process_next_job: ProcessNextJob
 
 
@@ -76,6 +84,17 @@ def build_library(settings: Settings, telemetry: Telemetry) -> LibraryModule:
     documents = PgDocumentRepository(pool)
     queue = PgJobQueue(pool, settings.stale_after_s, max_attempts=settings.job_max_attempts)
     blobs = LocalBlobStore(settings.blob_dir)
+    elements = PgElementRepository(pool)
+    # Raises UnsupportedOcrEngineError (a clear startup error) for OCR engines the parser
+    # cannot run yet (vision_llm, azure_document_intelligence).
+    parser = IsolatedParser(
+        docling_options(
+            settings.ocr_mode.value, settings.ocr_engine.value, settings.formula_enrichment
+        ),
+        command=[sys.executable, "-m", "procurement_app.bootstrap.parse_child"],
+        timeout_s=settings.parse_timeout_s,
+        log_level=settings.log_level,
+    )
     return LibraryModule(
         pool=pool,
         upload=UploadDocument(
@@ -91,8 +110,15 @@ def build_library(settings: Settings, telemetry: Telemetry) -> LibraryModule:
         get_document=GetDocument(documents),
         get_file=GetDocumentFile(documents, blobs),
         delete_document=DeleteDocument(documents, blobs),
+        list_elements=ListElements(documents, elements),
         process_next_job=ProcessNextJob(
-            documents, queue, telemetry, max_attempts=settings.job_max_attempts
+            documents,
+            queue,
+            parser,
+            elements,
+            blobs,
+            telemetry,
+            max_attempts=settings.job_max_attempts,
         ),
     )
 

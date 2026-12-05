@@ -7,7 +7,7 @@ so a port change breaks the fake at type-check time.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
@@ -18,9 +18,11 @@ from procurement_app.library.application import ports as library_ports
 from procurement_app.library.domain.models import (
     Chunk,
     Document,
+    Element,
     ElementKind,
     FigureDescription,
     ParsedDocument,
+    StoredElement,
 )
 from procurement_app.qa.application import ports as qa_ports
 from procurement_app.qa.domain.models import ChatMessage
@@ -33,9 +35,29 @@ from procurement_app.shared.telemetry import Kpi, Telemetry, check_labels
 
 @dataclass
 class FakeParser:
-    result: ParsedDocument
+    """Returns `result`, reporting `progress` steps first; raises `error` when set.
 
-    def parse(self, pdf_path: Path) -> ParsedDocument:
+    `before_finish` runs after the progress reports and before the result is returned, so a
+    test can change the world mid-parse (e.g. delete the document).
+    """
+
+    result: ParsedDocument
+    error: Exception | None = None
+    progress: list[tuple[int, int]] = field(default_factory=list)
+    before_finish: Callable[[], None] | None = None
+    paths: list[Path] = field(default_factory=list)
+
+    def parse(
+        self, pdf_path: Path, on_progress: library_ports.ProgressCallback | None = None
+    ) -> ParsedDocument:
+        self.paths.append(pdf_path)
+        for done, total in self.progress:
+            if on_progress is not None:
+                on_progress(done, total)
+        if self.before_finish is not None:
+            self.before_finish()
+        if self.error is not None:
+            raise self.error
         return self.result
 
 
@@ -82,11 +104,44 @@ class FakeDocumentRepository:
     def find_by_sha256(self, sha256: str) -> Document | None:
         return next((d for d in self.docs.values() if d.sha256 == sha256), None)
 
+    def update(self, document: Document) -> bool:
+        if document.id not in self.docs:
+            return False
+        self.docs[document.id] = document
+        return True
+
     def list(self) -> list[Document]:
         return sorted(self.docs.values(), key=lambda d: d.created_at)
 
     def delete(self, document_id: UUID) -> None:
         self.docs.pop(document_id, None)
+
+
+@dataclass
+class FakeElementRepository:
+    """Same contract as PgElementRepository. With `documents` set, replacing the elements
+    of a document that is not in it raises DocumentGoneError (the foreign key)."""
+
+    documents: FakeDocumentRepository | None = None
+    rows: dict[UUID, list[StoredElement]] = field(default_factory=dict)
+
+    def replace(self, document_id: UUID, elements: Sequence[Element]) -> None:
+        if self.documents is not None and self.documents.get(document_id) is None:
+            raise library_ports.DocumentGoneError(str(document_id))
+        self.rows[document_id] = [StoredElement(uuid4(), e) for e in elements]
+
+    def list(
+        self,
+        document_id: UUID,
+        page: int | None = None,
+        kinds: frozenset[ElementKind] | None = None,
+    ) -> list[StoredElement]:
+        return [
+            s
+            for s in self.rows.get(document_id, [])
+            if (page is None or any(p.page == page for p in s.element.provenance))
+            and (kinds is None or s.element.kind in kinds)
+        ]
 
 
 @dataclass
@@ -350,6 +405,7 @@ _tmp = Path("/tmp")  # noqa: S108
 _l1: library_ports.DocumentParser = FakeParser(ParsedDocument(page_count=0, elements=()))
 _l2: library_ports.Embedder = FakeEmbedder()
 _l3: library_ports.DocumentRepository = FakeDocumentRepository()
+_l3e: library_ports.ElementRepository = FakeElementRepository()
 _l4: library_ports.ChunkRepository = FakeChunkRepository()
 _l4v: library_ports.VectorIndex = FakeVectorIndex()
 _l4k: library_ports.KeywordIndex = FakeKeywordIndex()

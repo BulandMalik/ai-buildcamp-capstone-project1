@@ -1,4 +1,4 @@
-.PHONY: setup unsetup ai-test ai-security ai-sync ai-check secrets up up-all down logs pull-models dev-db dev-api dev-web test-integration eval
+.PHONY: setup unsetup ai-test ai-security ai-sync ai-check secrets up up-all down logs pull-models dev-db dev-api dev-web test-integration test-parser eval
 
 # ---- First-time setup ----
 setup:        ## Check/install tools, install deps, create .env, verify (ARGS=--yes|--check|--skip-verify)
@@ -56,6 +56,9 @@ dev-web:
 
 test-integration: ## Tests that need Postgres and a model provider (stack must be up)
 	scripts/with-dev-env.sh uv run pytest -m integration
+
+test-parser:  ## Real Docling on the fixtures (slow; needs `uv sync --extra worker` and the model files)
+	cd backend && uv run --extra worker pytest -m docling tests/docling
 
 eval:         ## Golden sets against the running stack; also a Langfuse experiment if enabled (phase 4)
 	@echo "Not implemented yet: added in build-plan phase 4." && exit 1

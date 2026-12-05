@@ -6,7 +6,13 @@ from uuid import uuid4
 
 import pytest
 
-from procurement_app.library.domain.models import Document, DocumentStatus, IllegalTransitionError
+from procurement_app.library.domain.models import (
+    Document,
+    DocumentMetadata,
+    DocumentStatus,
+    IllegalTransitionError,
+    ParseProgress,
+)
 
 
 def test_happy_path(new_document: Document) -> None:
@@ -68,3 +74,39 @@ def test_failed_needs_message_and_indexing_needs_pages(new_document: Document) -
         parsing.mark_failed(" ")
     with pytest.raises(ValueError, match="page_count"):
         parsing.start_indexing(0)
+
+
+def test_progress_is_reported_while_parsing_and_cleared_by_every_other_step(
+    new_document: Document,
+) -> None:
+    parsing = new_document.start_parsing()
+    assert parsing.progress is None
+    halfway = parsing.report_progress(8, 16)
+    assert halfway.progress == ParseProgress(8, 16) and parsing.progress is None
+    assert halfway.start_indexing(16).progress is None
+    assert halfway.mark_failed("x").progress is None
+
+
+@pytest.mark.parametrize("done, total", [(-1, 5), (6, 5), (0, 0), (1, -1)])
+def test_impossible_progress_is_rejected(done: int, total: int) -> None:
+    with pytest.raises(ValueError, match="progress"):
+        ParseProgress(done, total)
+
+
+def test_progress_outside_parsing_is_an_illegal_transition(new_document: Document) -> None:
+    with pytest.raises(IllegalTransitionError):
+        new_document.report_progress(1, 2)
+    with pytest.raises(IllegalTransitionError):
+        new_document.start_parsing().start_indexing(2).report_progress(1, 2)
+
+
+def test_metadata_is_set_when_indexing_starts_and_survives_to_ready_and_requeue(
+    new_document: Document,
+) -> None:
+    assert new_document.metadata == DocumentMetadata()
+    meta = DocumentMetadata(revision="Rev. 6", part_family="ESD5581")
+
+    ready = new_document.start_parsing().start_indexing(3, meta).mark_ready()
+    assert ready.metadata == meta
+    assert ready.requeue().metadata == meta  # replaced only when the next parse finishes
+    assert new_document.start_parsing().start_indexing(3).metadata == DocumentMetadata()

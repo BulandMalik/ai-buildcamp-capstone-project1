@@ -79,6 +79,9 @@ dev = [
   "bandit>=1.8",
   "pip-audit>=2.7",
   "types-pyyaml>=6.0",
+  # docling-core only (no PyTorch): unit-tests the Docling -> Element translation. Pinned
+  # to the version locked for the worker's docling.
+  "docling-core==2.108.0",
 ]
 
 [build-system]
@@ -141,6 +144,12 @@ plugins = ["pydantic.mypy"]
 module = ["docling.*", "pypdfium2.*", "pgvector.*"]
 ignore_missing_imports = true
 
+# docling-core (a dev dependency, used by the Docling translation tests) re-exports its types
+# from `docling_core.types.doc` without an explicit __all__.
+[[tool.mypy.overrides]]
+module = ["docling_core.*"]
+implicit_reexport = true
+
 # pytest: test runner. Command: `pytest` (run by `make ai-test`).
 [tool.pytest.ini_options]
 # Where pytest looks for test files.
@@ -149,9 +158,10 @@ testpaths = ["tests"]
 pythonpath = ["src", "."]
 # Options applied to every run. `-m 'not integration'` skips tests marked as integration,
 # because they need the Docker stack. Run them with `make test-integration`.
-addopts = "-m 'not integration'"
+addopts = "-m 'not integration and not docling'"
 markers = [
   "integration: needs the compose stack (Postgres, Ollama); run with `make test-integration`",
+  "docling: runs the real Docling models (PyTorch, model files); run with `make test-parser`",
 ]
 
 # coverage: measures which lines the tests execute (used via pytest-cov in `make ai-test`).

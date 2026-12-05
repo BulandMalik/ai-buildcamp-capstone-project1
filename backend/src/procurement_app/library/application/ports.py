@@ -9,7 +9,7 @@ Fusion of the two rankings is a pure domain rule (`domain/retrieval.py`).
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Protocol
@@ -18,24 +18,51 @@ from uuid import UUID
 from procurement_app.library.domain.models import (
     Chunk,
     Document,
+    Element,
     ElementKind,
     FigureDescription,
     ParsedDocument,
+    StoredElement,
 )
 from procurement_app.shared.kernel import BBox
 
 Ranked = list[tuple[UUID, float]]  # (chunk id, engine-specific score), best first
 
 
+class ParseTimeoutError(Exception):
+    """The parser ran longer than its time limit and was stopped."""
+
+    def __init__(self, timeout_s: int) -> None:
+        super().__init__(f"parsing exceeded {timeout_s} s and was stopped")
+        self.timeout_s = timeout_s
+
+
+class ParseFailedError(Exception):
+    """The parser could not produce a result (crash, out of memory, unreadable PDF).
+    The same file would fail the same way, so the job is not retried."""
+
+
+class DocumentGoneError(Exception):
+    """The document was deleted while a job was working on it."""
+
+
+# Called by a parser with (pages_done, pages_total) as it advances.
+ProgressCallback = Callable[[int, int], None]
+
+
 class DocumentParser(Protocol):
     """Turns a PDF into layout elements with normalized page/bbox provenance.
 
     OCR of raster regions happens inside the parser adapter, using the configured
-    OCR engine (local RapidOCR/Tesseract, the vision model, or Azure Document
-    Intelligence).
+    OCR engine (local RapidOCR or Tesseract; others may follow).
+
+    Raises ParseTimeoutError when it exceeds its time limit and ParseFailedError when it
+    cannot parse the file. Exceptions raised by `on_progress` propagate and stop the parse.
     """
 
-    def parse(self, pdf_path: Path) -> ParsedDocument: ...
+    def parse(
+        self, pdf_path: Path, on_progress: ProgressCallback | None = None
+    ) -> ParsedDocument: ...
 
 
 class Embedder(Protocol):
@@ -78,9 +105,34 @@ class DocumentRepository(Protocol):
 
     def find_by_sha256(self, sha256: str) -> Document | None: ...
 
+    def update(self, document: Document) -> bool:
+        """UPDATE an existing row only. False when the row is gone (deleted meanwhile), so a
+        progress save never brings a deleted document back. `save` stays the upsert."""
+        ...
+
     def list(self) -> list[Document]: ...
 
     def delete(self, document_id: UUID) -> None: ...
+
+
+class ElementRepository(Protocol):
+    """Parsed layout elements of a document (Postgres `elements`)."""
+
+    def replace(self, document_id: UUID, elements: Sequence[Element]) -> None:
+        """Atomically replace all elements of a document, keeping their order.
+
+        Raises DocumentGoneError if the document no longer exists.
+        """
+        ...
+
+    def list(
+        self,
+        document_id: UUID,
+        page: int | None = None,
+        kinds: frozenset[ElementKind] | None = None,
+    ) -> list[StoredElement]:
+        """Elements in reading order; `page` keeps those that touch that page."""
+        ...
 
 
 class ChunkRepository(Protocol):

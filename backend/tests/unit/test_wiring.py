@@ -20,6 +20,7 @@ from procurement_app.bootstrap import worker as worker_module
 from procurement_app.bootstrap.container import build_container
 from procurement_app.bootstrap.main import create_app
 from procurement_app.bootstrap.settings import Settings
+from procurement_app.library.adapters.outbound.docling.options import UnsupportedOcrEngineError
 
 BACKEND = Path(__file__).resolve().parents[2]
 
@@ -50,10 +51,54 @@ def test_building_the_container_does_not_connect() -> None:
     assert container.settings.stale_after_s == container.settings.parse_timeout_s + 300
 
 
+@pytest.mark.parametrize("engine", ["vision_llm", "azure_document_intelligence"])
+def test_an_ocr_engine_without_parser_support_stops_startup_with_a_clear_error(
+    engine: str,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        ocr_engine=engine,
+        allow_external_models=True,
+        azure_document_intelligence_endpoint="https://example.invalid",
+        azure_document_intelligence_key="di-test",
+    )
+    with pytest.raises(UnsupportedOcrEngineError, match="not available yet"):
+        build_container(settings)
+
+
+def test_the_parser_runs_as_a_child_process_and_the_api_never_imports_docling() -> None:
+    code = (
+        "import sys; from procurement_app.bootstrap.main import create_app;"
+        " from procurement_app.bootstrap.container import build_container;"
+        " from procurement_app.bootstrap.settings import Settings;"
+        " create_app(build_container(Settings(_env_file=None)));"
+        " assert not [m for m in sys.modules if m == 'docling' or m.startswith('docling.')];"
+        " assert 'procurement_app.library.adapters.outbound.docling.converter'"
+        " not in sys.modules"
+    )
+    result = subprocess.run(  # noqa: S603  (fixed argv, no shell)
+        [sys.executable, "-c", code],
+        cwd=BACKEND,
+        env={
+            "PYTHONPATH": str(BACKEND / "src"),
+            "PROCUREMENT_LLM_PROVIDER": "ollama",
+            "PROCUREMENT_EMBEDDING_PROVIDER": "ollama",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_documents_routes_are_mounted() -> None:
     app = create_app(build_container(Settings(_env_file=None)))
     paths = set(app.openapi()["paths"])
-    assert {"/api/documents", "/api/documents/{document_id}/file"} <= paths
+    assert {
+        "/api/documents",
+        "/api/documents/{document_id}/file",
+        "/api/documents/{document_id}/elements",
+    } <= paths
 
 
 def test_lifespan_migrates_then_opens_the_pool_and_closes_it(
