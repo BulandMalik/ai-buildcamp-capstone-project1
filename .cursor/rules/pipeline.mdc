@@ -4,4 +4,4 @@ alwaysApply: true
 ---
 - `AGENTS.md` is the source of truth; follow its pipeline and standards.
 - Files in `.cursor/agents/`, `.claude/agents/`, `.claude/skills/`, `.github/agents/`, `.github/prompts/` and `.codex/agents/` are generated. Edit `.ai/agents/`, `.ai/commands/` or `.ai/models.json` instead, then run `make ai-sync`.
-- Never `git push`, open a PR, or merge without explicit approval from the human in this chat.
+- Never `git push`, open a PR, or merge without explicit approval from the human in this chat. A request that grants standing approval (AGENTS.md rule 3a) covers the plan gate and a draft PR only; merging always needs the human.

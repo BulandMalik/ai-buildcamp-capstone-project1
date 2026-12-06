@@ -140,11 +140,11 @@ Every feature runs through five agents in order. Each writes a handoff file in
 
 | # | Agent | Writes | Gate to continue |
 |---|-------|--------|------------------|
-| 1 | `planner` | `01-plan.md` | Human approves the plan |
+| 1 | `planner` | `01-plan.md` | Human approves the plan (or standing approval, rule 3a) |
 | 2 | `implementer` | code + `02-implementation.md` | Builds, follows plan |
 | 3 | `tester` | tests + `03-test-report.md` | `Verdict: PASS` |
 | 4 | `security` | `04-security-report.md` | `Verdict: PASS` (no unaccepted High/Critical) |
-| 5 | `pr` | `05-pr.md`, local commits | Human approves push |
+| 5 | `pr` | `05-pr.md`, local commits | Human approves push (or standing approval, rule 5) |
 
 Rules for the orchestrator (the main chat that invokes the agents):
 
@@ -152,9 +152,20 @@ Rules for the orchestrator (the main chat that invokes the agents):
    Create the folder and copy templates from `.ai/templates/`.
 2. Work on a branch `feat/<short-kebab-feature>`; never on `main`.
 3. Stop after the planner and ask the human to approve or edit `01-plan.md`.
+   3a. **Standing approval (opt-in).** Only when the human's request says so in
+   words (for example "run the pipeline without confirmations", "auto approve",
+   "open the PR when it passes"), the orchestrator records
+   `Status: APPROVED (standing approval from the human, <date>, request: "<quote>")`
+   in `01-plan.md` and continues without asking. It covers the plan gate and
+   opening a **draft** PR for that run. It never covers: accepting a High or
+   Critical security finding, merging, pushing to `main`, force-pushing, or going
+   past the 2-loop limit. Those still stop and ask the human. A request without
+   that wording gets the normal gates.
 4. If tester or security returns `FAIL`, send the report back to `implementer`
    and re-run that gate. **Max 2 loops per gate**, then stop and ask the human.
 5. Never `git push`, open a PR, or merge without explicit human approval in chat.
+   Standing approval (rule 3a) is that approval for a draft PR only. Merging
+   always needs a human.
 6. Each agent reads only the previous handoff files plus the code it needs,
    not the whole chat history.
 
