@@ -241,7 +241,8 @@ queued ──► parsing ──► indexing ──► ready
 `mark_ready`, `mark_failed`, `requeue`) returns a new object or raises
 `IllegalTransitionError`. Only `ready` documents are searchable or open in diagram
 mode. The repository saves the whole aggregate (`save(document)`), never a loose
-status field.
+status field. While `indexing`, `report_step` records the finer step (`chunking`,
+`embedding`, `storing`), and `mark_failed` records the stage it failed in.
 
 ### 3.5 Planned extensions (future bounded contexts)
 
@@ -489,7 +490,7 @@ rewrite. Rules from phase 5 on:
 | Rule | Why it makes the split cheap |
 |------|------------------------------|
 | One folder per future microfrontend: `frontend/src/features/<area>/` with its own components, hooks, API calls and tests | Each folder becomes its own package/app |
-| Features never import each other; they talk through the shell: URL routes and a small typed event bus (`shared/events.ts`, e.g. `citation:open {documentId, page, bbox}`) | Same contracts work across separately deployed bundles |
+| Features never import each other; they talk through the shell: URL routes and a small typed event bus (`shared/events.tsx`, e.g. `citation:open {documentId, page, bbox}`) | Same contracts work across separately deployed bundles |
 | Shared code only in `frontend/src/shared/` (API client with app_tid, design tokens, UI primitives); no feature state in it | Becomes a versioned shared package |
 | Each feature reads its own settings through `config.ts` (`VITE_*` from `frontend/.env`) | Each microfrontend later gets its own `.env` |
 | The shell (`App.tsx`) only does layout, routing and composition | Becomes the host application |
@@ -577,7 +578,13 @@ claim job ─► parse (Docling; OCR on raster regions) ─► normalize boxes �
   `[0, 1]` with a top-left origin, which is what the browser overlay needs. Doing this
   in one place avoids the classic flipped-highlight bug.
 - **Status stages**: `queued → parsing → indexing → ready` or `failed` with an error
-  message. Progress (pages parsed, figures described) is stored on the document row.
+  message. While `indexing`, the document also reports its step (`chunking`,
+  `embedding`, `storing`), saved before each step starts; the API shows the finest
+  one as `stage`, and a failed document keeps `failed_stage` (the stage it stopped in),
+  so the UI timeline can show where it failed. Progress (pages parsed) and the step
+  are stored in the document row's `stage_progress` json. A failed document can be
+  retried (`POST /api/documents/{id}/retry`): it goes back to `queued` with a new job.
+  Phase 2b adds one more step (enriching figures).
 - **Idempotent**: re-running a job replaces that document's chunks, vectors and
   keyword entries. The document is only `ready` after all three are written.
 - **Timeouts**: a per-document parse timeout (default 20 min) and per-call model
@@ -706,7 +713,8 @@ model requires re-indexing; the stored `embedding_model` detects a mismatch at s
 | GET | `/api/ready` | DB and model server reachable |
 | POST | `/api/documents` | Upload (multipart) → 202 with id |
 | GET | `/api/documents` | List with status |
-| GET | `/api/documents/{id}` | Status, page count, progress, error |
+| GET | `/api/documents/{id}` | Status, `stage`, `failed_stage`, page count, progress, error |
+| POST | `/api/documents/{id}/retry` | Re-queue a `failed` document → 202 (404 unknown, 409 not failed) |
 | GET | `/api/documents/{id}/file` | Original PDF (for the viewer) |
 | GET | `/api/documents/{id}/elements?page=N&kind=figure,table` | Detected boxes (for snap-to-figure) |
 | DELETE | `/api/documents/{id}` | Delete document, chunks, blob |
