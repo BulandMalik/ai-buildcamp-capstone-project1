@@ -12,10 +12,12 @@ from pydantic import BaseModel
 
 from procurement_app.library.application.documents import (
     DeleteDocument,
+    DocumentNotRetryableError,
     GetDocument,
     GetDocumentFile,
     ListDocuments,
     ListElements,
+    RetryDocument,
     UploadDocument,
 )
 from procurement_app.library.application.published import DocumentNotFoundError
@@ -44,6 +46,8 @@ class DocumentOut(BaseModel):
     id: UUID
     filename: str
     status: str
+    stage: str  # finest-grained: queued | parsing | chunking | embedding | storing | ready | failed
+    failed_stage: str | None  # the stage a failed document stopped in
     page_count: int | None
     error: str | None
     created_at: datetime
@@ -57,6 +61,8 @@ class DocumentOut(BaseModel):
             id=document.id,
             filename=document.filename,
             status=document.status.value,
+            stage=document.stage,
+            failed_stage=document.failed_stage,
             page_count=document.page_count,
             error=document.error,
             created_at=document.created_at,
@@ -131,6 +137,7 @@ def library_router(
     get_document: GetDocument,
     get_file: GetDocumentFile,
     delete_document: DeleteDocument,
+    retry_document: RetryDocument,
     list_elements: ListElements,
     max_upload_bytes: int,
 ) -> APIRouter:
@@ -190,6 +197,15 @@ def library_router(
             content_disposition_type="inline",
             headers={"X-Content-Type-Options": "nosniff"},
         )
+
+    @router.post("/{document_id}/retry", status_code=202)
+    def retry(document_id: UUID) -> DocumentOut:
+        try:
+            return DocumentOut.of(retry_document.execute(document_id))
+        except DocumentNotFoundError as exc:
+            raise _not_found() from exc
+        except DocumentNotRetryableError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.delete("/{document_id}", status_code=204)
     def remove(document_id: UUID) -> Response:

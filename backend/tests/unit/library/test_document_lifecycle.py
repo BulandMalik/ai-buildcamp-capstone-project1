@@ -11,6 +11,7 @@ from procurement_app.library.domain.models import (
     DocumentMetadata,
     DocumentStatus,
     IllegalTransitionError,
+    IndexingStep,
     ParseProgress,
 )
 
@@ -110,3 +111,48 @@ def test_metadata_is_set_when_indexing_starts_and_survives_to_ready_and_requeue(
     assert ready.metadata == meta
     assert ready.requeue().metadata == meta  # replaced only when the next parse finishes
     assert new_document.start_parsing().start_indexing(3).metadata == DocumentMetadata()
+
+
+def test_stage_is_the_status_except_for_the_indexing_step(new_document: Document) -> None:
+    assert new_document.stage == "queued"
+    parsing = new_document.start_parsing()
+    assert parsing.stage == "parsing"
+    indexing = parsing.start_indexing(2)
+    assert indexing.stage == "indexing"
+    embedding = indexing.report_step(IndexingStep.EMBEDDING)
+    assert embedding.stage == "embedding" and indexing.step is None
+    ready = embedding.mark_ready()
+    assert ready.stage == "ready" and ready.step is None
+
+
+def test_step_is_only_reported_while_indexing(new_document: Document) -> None:
+    with pytest.raises(IllegalTransitionError):
+        new_document.report_step(IndexingStep.CHUNKING)
+    with pytest.raises(IllegalTransitionError):
+        new_document.start_parsing().report_step(IndexingStep.CHUNKING)
+    with pytest.raises(IllegalTransitionError):
+        new_document.start_parsing().start_indexing(1).mark_ready().report_step(
+            IndexingStep.STORING
+        )
+
+
+def test_failure_records_the_stage_it_happened_in(new_document: Document) -> None:
+    parsing = new_document.start_parsing()
+    assert parsing.mark_failed("x").failed_stage == "parsing"
+    embedding = parsing.start_indexing(2).report_step(IndexingStep.EMBEDDING)
+    failed = embedding.mark_failed("x")
+    assert failed.failed_stage == "embedding" and failed.step is None
+    assert failed.stage == "failed"
+    assert new_document.mark_failed("x").failed_stage == "queued"
+
+
+def test_requeue_and_restart_clear_step_and_failed_stage(new_document: Document) -> None:
+    failed = (
+        new_document.start_parsing()
+        .start_indexing(2)
+        .report_step(IndexingStep.STORING)
+        .mark_failed("x")
+    )
+    requeued = failed.requeue()
+    assert requeued.failed_stage is None and requeued.step is None
+    assert failed.requeue().start_parsing().failed_stage is None

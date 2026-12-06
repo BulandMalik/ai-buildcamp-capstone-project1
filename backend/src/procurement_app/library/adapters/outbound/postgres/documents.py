@@ -17,6 +17,7 @@ from procurement_app.library.domain.models import (
     Document,
     DocumentMetadata,
     DocumentStatus,
+    IndexingStep,
     ParseProgress,
 )
 
@@ -59,6 +60,8 @@ def _to_document(row: tuple[Any, ...]) -> Document:
         created_app_tid=tid,
         metadata=DocumentMetadata(manufacturer, part_family, document_number, revision, published),
         progress=_progress_from_json(stage_progress),
+        step=_step_from_json(stage_progress),
+        failed_stage=_failed_stage_from_json(stage_progress),
     )
 
 
@@ -68,16 +71,33 @@ def _progress_from_json(data: Any) -> ParseProgress | None:
     return ParseProgress(int(data["pages_done"]), int(data["pages_total"]))
 
 
+def _step_from_json(data: Any) -> IndexingStep | None:
+    value = data.get("step") if isinstance(data, dict) else None
+    try:
+        return IndexingStep(value) if value is not None else None
+    except ValueError:  # written by a newer version
+        return None
+
+
+def _failed_stage_from_json(data: Any) -> str | None:
+    value = data.get("failed_stage") if isinstance(data, dict) else None
+    return value if isinstance(value, str) else None
+
+
 def _progress_to_json(document: Document) -> Jsonb:
-    if document.progress is None:
-        return Jsonb({})
-    return Jsonb(
-        {
-            "stage": document.status.value,
-            "pages_done": document.progress.pages_done,
-            "pages_total": document.progress.pages_total,
-        }
-    )
+    """`stage_progress` holds only the keys that apply; `{}` for an idle document."""
+    data: dict[str, Any] = {}
+    if document.progress is not None:
+        data.update(
+            stage=document.status.value,
+            pages_done=document.progress.pages_done,
+            pages_total=document.progress.pages_total,
+        )
+    if document.step is not None:
+        data["step"] = document.step.value
+    if document.failed_stage is not None:
+        data["failed_stage"] = document.failed_stage
+    return Jsonb(data)
 
 
 def _values(document: Document) -> tuple[Any, ...]:

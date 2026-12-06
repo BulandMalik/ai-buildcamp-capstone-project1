@@ -19,6 +19,14 @@ class DocumentStatus(StrEnum):
     FAILED = "failed"
 
 
+class IndexingStep(StrEnum):
+    """Where a document is while `indexing`; shown to people as the ingestion timeline."""
+
+    CHUNKING = "chunking"
+    EMBEDDING = "embedding"
+    STORING = "storing"
+
+
 class IllegalTransitionError(Exception):
     """Raised when a Document is asked to move to a status its lifecycle forbids."""
 
@@ -76,7 +84,9 @@ class Document:
     error: str | None = None
     created_app_tid: str | None = None  # the upload's application transaction id
     metadata: DocumentMetadata = field(default_factory=DocumentMetadata)
-    progress: ParseProgress | None = None  # only while parsing (and kept on failure)
+    progress: ParseProgress | None = None  # only while parsing
+    step: IndexingStep | None = None  # only while indexing
+    failed_stage: str | None = None  # the `stage` the document was in when it failed
 
     @classmethod
     def register(
@@ -113,13 +123,21 @@ class Document:
         return replace(self, status=status, **changes)  # type: ignore[arg-type]
 
     def start_parsing(self) -> Document:
-        return self._to(DocumentStatus.PARSING, error=None, progress=None)
+        return self._to(
+            DocumentStatus.PARSING, error=None, progress=None, step=None, failed_stage=None
+        )
 
     def report_progress(self, pages_done: int, pages_total: int) -> Document:
         """Parser progress; only meaningful (and only allowed) while `parsing`."""
         if self.status is not DocumentStatus.PARSING:
             raise IllegalTransitionError(f"progress cannot be reported while {self.status}")
         return replace(self, progress=ParseProgress(pages_done, pages_total))
+
+    def report_step(self, step: IndexingStep) -> Document:
+        """Which indexing step is running; only allowed while `indexing`."""
+        if self.status is not DocumentStatus.INDEXING:
+            raise IllegalTransitionError(f"a step cannot be reported while {self.status}")
+        return replace(self, step=step)
 
     def start_indexing(self, page_count: int, metadata: DocumentMetadata | None = None) -> Document:
         if page_count < 1:
@@ -129,18 +147,34 @@ class Document:
             page_count=page_count,
             metadata=metadata if metadata is not None else self.metadata,
             progress=None,
+            step=None,
         )
 
     def mark_ready(self) -> Document:
-        return self._to(DocumentStatus.READY)
+        return self._to(DocumentStatus.READY, step=None)
 
     def mark_failed(self, error: str) -> Document:
         if not error.strip():
             raise ValueError("a failed document needs an error message")
-        return self._to(DocumentStatus.FAILED, error=error, progress=None)
+        return self._to(
+            DocumentStatus.FAILED,
+            error=error,
+            progress=None,
+            step=None,
+            failed_stage=self.stage,
+        )
 
     def requeue(self) -> Document:
-        return self._to(DocumentStatus.QUEUED, error=None, progress=None)
+        return self._to(
+            DocumentStatus.QUEUED, error=None, progress=None, step=None, failed_stage=None
+        )
+
+    @property
+    def stage(self) -> str:
+        """The finest-grained stage: the indexing step while indexing, else the status."""
+        if self.status is DocumentStatus.INDEXING and self.step is not None:
+            return self.step.value
+        return self.status.value
 
     @property
     def is_searchable(self) -> bool:

@@ -56,6 +56,7 @@ from procurement_app.library.application.documents import (
     GetDocumentFile,
     ListDocuments,
     ListElements,
+    RetryDocument,
     UploadDocument,
 )
 from procurement_app.library.application.embedding_check import CheckEmbeddingModel
@@ -83,6 +84,7 @@ class LibraryModule:
     get_document: GetDocument
     get_file: GetDocumentFile
     delete_document: DeleteDocument
+    retry_document: RetryDocument
     list_elements: ListElements
     process_next_job: ProcessNextJob
     # Hybrid search over ready documents: handed to the qa context's port in phase 4.
@@ -168,6 +170,7 @@ def build_library(settings: Settings, telemetry: Telemetry) -> LibraryModule:
         get_document=GetDocument(documents),
         get_file=GetDocumentFile(documents, blobs),
         delete_document=DeleteDocument(documents, blobs),
+        retry_document=RetryDocument(documents, queue, telemetry),
         list_elements=ListElements(documents, elements),
         process_next_job=ProcessNextJob(
             documents,

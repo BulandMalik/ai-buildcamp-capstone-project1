@@ -42,6 +42,7 @@ def create_app(container: Container | None = None) -> FastAPI:
         get_document=lib.get_document,
         get_file=lib.get_file,
         delete_document=lib.delete_document,
+        retry_document=lib.retry_document,
         list_elements=lib.list_elements,
         max_upload_bytes=c.settings.max_upload_bytes,
     )
