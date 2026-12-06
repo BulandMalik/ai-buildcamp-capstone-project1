@@ -29,8 +29,20 @@ export BASE="http://localhost:8080/api"      # make up
 psqlx() { docker exec -i procurement-app-db-1 sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -P pager=off'; }
 ```
 
-`psqlx` reads SQL from standard input, so you never have to quote nested quotes. Run
-`echo "SELECT 1;" | psqlx` to test it.
+`psqlx` is **not** a program you install. It is a small shell function, defined by the lines above,
+that runs `psql` (the PostgreSQL command-line client) inside the `procurement-app-db-1` container:
+
+- `psql` is the real Postgres CLI. It ships inside the database container, so you do not need
+  Postgres installed on your Mac.
+- `docker exec -i` passes what you type into the container. `psqlx` therefore reads SQL from
+  standard input, so you write the query as a here-document (`<<SQL … SQL`) and do not have to escape
+  the quotes inside it. Without it you would write
+  `docker exec procurement-app-db-1 sh -c 'psql ... -c "SELECT …"'` and fight nested quotes.
+- The container's own `$POSTGRES_USER` and `$POSTGRES_DB` are read inside the container, so the
+  credentials stay out of this guide and out of your shell.
+
+It exists only in the terminal where you ran the `export`/`psqlx()` lines. A new terminal needs
+them again. Run `echo "SELECT 1;" | psqlx` to test it; it should print `1`.
 
 ## Part A: start the stack and check the migration
 
@@ -94,6 +106,32 @@ Expected: the status goes `queued`, then `parsing` with `progress` showing `page
 
 If it stays `queued`, the worker is not running (`docker compose ps`, `docker compose logs worker`).
 The first parse after a fresh build is slower because the models load.
+
+**If the loop prints only `ready`** (a small PDF can finish before the first poll), you did not miss
+a bug: `progress` is only set while the status is `parsing`. To see it, poll faster and print every
+line. Upload a new copy (not a duplicate: delete the old one first), then run:
+
+```bash
+while :; do
+  s=$(curl -s "$BASE/documents/$ID" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["status"], d["progress"])')
+  echo "$s"
+  case "$s" in ready*|failed*) break;; esac
+  sleep 0.5
+done
+```
+
+Each line is `status progress`. Expect some `parsing {'pages_done': n, 'pages_total': 9}` lines before
+`ready None`. If every line is `ready None`, the parse finished before the first poll; that is fine.
+
+**Confirm it really parsed** (a `ready` document from an old upload has no elements):
+
+```bash
+curl -s "$BASE/documents/$ID/elements" | python3 -c 'import sys,json; print("elements:", len(json.load(sys.stdin)))'
+curl -s "$BASE/documents/$ID" | python3 -c 'import sys,json; print(json.load(sys.stdin)["metadata"])'
+```
+
+Expected: `elements` is greater than 0 and `metadata` has `manufacturer`, `part_family` and `revision`
+filled in. If both are empty, the document was never parsed: delete it and upload again.
 
 ## Part C: the document record and its metadata (AC7)
 
