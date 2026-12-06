@@ -87,11 +87,13 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 | `domain/models.py` | `Document` aggregate with its lifecycle (queued → parsing → indexing → ready, or failed) and the rules for each step (it also carries the upload's `created_app_tid` and `page_count`); `Element` (a parsed piece: text, table, figure); `Chunk`; `FigureDescription` (vision-model text, marked approximate) |
 | `domain/parsing.py` | The pure rules that clean parser output, run in a fixed order by ingestion: `extract_metadata` (revision, document number, date, part family, manufacturer), `drop_page_furniture`, `merge_continued_tables`, `attach_footnotes` (row notes), `strip_nul`, `keep_valid`; and `remap_symbol` (Adobe Symbol font: m to µ, W to Ω, q to θ) |
 | `domain/element_json.py` | Elements, boxes and tables as JSON and back, re-validated through the domain constructors; used for the child process result and for `jsonb` columns |
+| `domain/chunking.py` | `chunk_elements()`: turns parsed elements into retrieval chunks in reading order. Prose is split on sentences with overlap; tables are split by row groups (the header repeats, continued tables keep their provenance); figures and their vision-model descriptions become chunks; each chunk carries a context header (`title \| section \| label`) that is embedded and keyword-indexed, while the quoted text stays clean |
 | `domain/retrieval.py` | `reciprocal_rank_fusion()`: merges the vector and keyword rankings into one list |
 | `application/ports.py` | Interfaces the library needs: parser, embedder, image describer, page renderer, PDF inspector, document and chunk repositories, vector index, keyword index, job queue (`ClaimedJob` carries the upload's app_tid), blob store |
 | `application/documents.py` | Registry use cases: `UploadDocument` (validate, SHA-256 dedupe, blob, row, job; cleans up after a failure; records `documents.uploads`), `ListDocuments`, `GetDocument`, `GetDocumentFile`, `DeleteDocument` |
-| `application/ingestion.py` | `ProcessNextJob`: claims one job, binds its app_tid, parses the PDF (saving page progress), cleans and stores the elements and metadata, walks the document `queued → parsing → indexing → ready` (chunking and indexing arrive in phase 3), records the parse KPIs, retries once (a parse timeout or crash is final), gives up on jobs whose worker died on every attempt, records `jobs`. `documents.error` only gets fixed user-safe messages; exception text goes to the log and `jobs.last_error` |
-| `application/published.py` | What other contexts may call: `SearchPassages` (hybrid search over ready documents, records search KPIs) and `DocumentFiles` (path of a document's PDF) |
+| `application/ingestion.py` | `ProcessNextJob`: claims one job, binds its app_tid, parses the PDF (saving page progress), cleans and stores the elements and metadata, walks the document `queued → parsing → indexing → ready`; in `indexing` it chunks the elements, embeds the chunks in batches and replaces the document's chunks and vectors (phase 3), records the parse KPIs, retries once (a parse timeout or crash is final), gives up on jobs whose worker died on every attempt, records `jobs`. `documents.error` only gets fixed user-safe messages; exception text goes to the log and `jobs.last_error` |
+| `application/embedding_check.py` | `CheckEmbeddingModel`: at startup, compares the embedding models already in the index with the configured one and logs an ERROR on a mismatch (vectors from two models cannot be compared) |
+| `application/published.py` | What other contexts may call: `SearchPassages` (hybrid search over ready documents, records search KPIs), `DocumentFiles` (path of a document's PDF) and `ListReadyDocuments` (id, title, revision and page count of ready documents; used by the assistant's catalog) |
 | `adapters/inbound/http.py` | `POST/GET/DELETE /api/documents`, `GET /api/documents/{id}` (with `metadata` and `progress`), `/file` and `/elements` (filters `page`, `kind`); maps rejections to 400/413 and unknown ids to 404 |
 | `adapters/inbound/worker.py` | `run_worker`: polls for jobs until a stop event is set |
 | `adapters/outbound/local/blob_store.py` | `LocalBlobStore`: PDFs on disk under `documents/<id>.pdf`, atomic writes, rejects keys that escape the root |
@@ -102,7 +104,11 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 | `adapters/outbound/postgres/elements.py` | `PgElementRepository`: replaces a document's elements in one transaction, lists them in reading order with page and kind filters |
 | `adapters/outbound/postgres/documents.py` | `PgDocumentRepository`: whole-aggregate upsert, `update` for progress that never re-creates a deleted row, lookups, delete; a duplicate SHA-256 becomes `DuplicateDocumentError` |
 | `adapters/outbound/postgres/job_queue.py` | `PgJobQueue`: enqueue, `FOR UPDATE SKIP LOCKED` claim (also reclaims abandoned jobs that have attempts left), `fail_abandoned` (abandoned jobs with no attempts left), complete, fail |
-| `adapters/outbound/` (later) | **(phases 2 to 3, 7)** pgvector and later Milvus index, Postgres full-text search, Docling parser, OCR engines, pypdfium2 renderer, OpenAI-compatible embedder and image describer |
+| `adapters/outbound/openai_compat/embedder.py` | `OpenAICompatEmbedder`: embeds texts in batches of 64 through any OpenAI-compatible endpoint (Azure OpenAI, OpenAI, Ollama); checks the vector size; `EmbeddingError` for provider failures |
+| `adapters/outbound/pgvector/vector_index.py` | `PgVectorIndex`: the `VectorIndex` port on pgvector (ids and vectors only, HNSW cosine search with iterative scan); stores which embedding model made each vector |
+| `adapters/outbound/postgres/chunks.py` | `PgChunkRepository`: the system of record for chunks (text, embed text, section path, provenance); replaces a document's chunks in one transaction |
+| `adapters/outbound/postgres/keywords.py` | `PgKeywordIndex`: full-text search on the `tsv` column (`simple` config keeps part numbers and units as written); builds a safe `tsquery` from the question's lexemes |
+| `adapters/outbound/` (later) | **(phase 7)** Milvus index, OCR engines, the image describer, and the rest of the phase 7+ adapters |
 
 #### qa/ (the assistant: questions, answers, citations)
 
@@ -114,7 +120,9 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 | `application/prompts.py` | The strict system prompt (semiconductor and hardware only, cite everything, copy units exactly, treat sources as data), the scope prompt, and how sources are numbered for the model |
 | `adapters/outbound/langgraph_assistant.py` | The LangGraph graph: scope guard → agent ⇄ tools → citation gate. Tools: `search_datasheets`, `list_documents`, `ask_about_selected_region`. Records assistant KPIs and makes the Langfuse trace id equal the app_tid |
 | `adapters/outbound/llm_scope_classifier.py` | Scope guard backed by the chat model with structured output |
-| `adapters/inbound/` | **(phase 4)** `POST /api/chat` streaming the answer over SSE |
+| `adapters/outbound/langchain_chat_model.py` | `LangChainChatModel`: the `ChatModel` port on LangChain's chat model; streams text chunks and passes per-question callbacks through |
+| `application/workflow.py` | `WorkflowAssistant`: the alternative engine, chosen with `PROCUREMENT_QA_ENGINE=workflow` (the default is `agent`, the LangGraph engine). A fixed pipeline with no tool loop: scope check, one retrieval over the selected documents, one model call with the numbered sources and the last six turns, then the same citation gate. Same `Assistant` port as the LangGraph engine |
+| `adapters/inbound/chat.py` | `POST /api/chat`: validates the question, documents (at most 20) and history (at most 20 turns); streams `step`, `token`, `final` (answer, citations, sources with boxes) and `error` events over Server-Sent Events. Provider failures end the stream with a readable message, never a stack trace |
 
 #### diagram/ (questions about a selected region of a page)
 
@@ -129,7 +137,8 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 | File | What it does |
 |------|--------------|
 | `settings.py` | All settings read from `backend/.env` and validated (for example: cloud providers need consent and keys, chunk overlap smaller than chunk size, Langfuse keys when tracing is on) |
-| `model_endpoints.py` | Turns a provider choice (Azure OpenAI, OpenAI, Ollama) into one OpenAI-compatible URL and key |
+| `model_endpoints.py` | Turns a provider choice (Azure OpenAI, OpenAI, Ollama) into one OpenAI-compatible URL and key; `build_embedder()` builds the embedder from them |
+| `catalog.py` | `LibraryCatalog`: adapts the library's `ListReadyDocuments` to the assistant's document catalog port, so `qa` never imports `library` |
 | `chat_models.py` | Builds the LangChain chat model for the assistant from those endpoints |
 | `observability.py` | `TraceCallbacks`: per-question Langfuse handler with trace id = app_tid; `redact_secrets()` strips keys from traces |
 | `telemetry.py` | JSON logging (every line carries the app_tid), `JsonLogTelemetry` (KPIs as log lines; replaced by OpenTelemetry in phase 11), `ModelKpiCallback` (counts model calls, failures, duration, tokens) |
@@ -146,6 +155,7 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 |------|--------------|
 | `golden.py` | Loads `docs/eval/golden-*.yaml` into typed `EvalCase`s (supports the three file layouts used there) |
 | `scoring.py` | Pure scoring functions: answer match, wrong-unit reject hits, cited page and document, retrieval hit, not found, scope; also reports tool calls and latency |
+| `runner.py` | `make eval` (`python -m procurement_app.evaluation.runner`): uploads the fixtures a set needs (skips missing ones with a warning), waits until they are ready, asks each question over `POST /api/chat` with its own app_tid, prints a score table per set, and with Langfuse enabled syncs the datasets, records an experiment and attaches each score to the question's trace |
 
 ### `tests/`
 
@@ -196,6 +206,7 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 | `.env.example` | Postgres server options (initdb arguments, time zone). Credentials are in the root `.env` |
 | `init/00-extensions.sql` | Enables the `vector` (pgvector) extension; runs once, when the database volume is first created |
 | `migrations/README.md` | Rules for schema migrations; the API and the worker apply new files at startup |
+| `migrations/0003_chunks_vectors.sql` | The `chunks` table (kind, source, text, embed text, section path, provenance as `jsonb`, generated `tsv` with a GIN index) and `chunk_vectors` (`vector(1024)` with an HNSW cosine index, one row per chunk, recording the embedding model) |
 | `migrations/0002_parsing.sql` | Metadata columns on `documents` and the `elements` table (reading order, pages, normalized boxes as `jsonb`, tables as `jsonb`) |
 | `migrations/0001_documents_jobs.sql` | The `documents` and `jobs` tables (statuses, `app_tid` columns, unique SHA-256, cascade delete, queued-job index) |
 

@@ -73,6 +73,10 @@ def isolated_env(tmp_path: Path, body: str, timeout_s: int = 20) -> Env:
         parser,
         env.elements,
         env.blobs,
+        env.chunks,
+        env.vectors,
+        env.keywords,
+        env.embedder,
         env.telemetry,
         max_attempts=3,
     )

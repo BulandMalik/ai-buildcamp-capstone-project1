@@ -1,9 +1,10 @@
 """Worker use case: claim one ingestion job and walk its document through the lifecycle.
 
-queued -> parsing (the parser runs, progress is saved) -> indexing -> ready. Phase 2 stores
-the parsed elements and the document metadata; the `indexing` step is still a no-op until
-phase 3 adds chunking and embeddings. The job's `app_tid` (the upload's id) is bound for
-the whole run, so every log line, KPI and SQL comment of this ingestion carries it.
+queued -> parsing (the parser runs, progress is saved) -> indexing -> ready. Parsing stores
+the cleaned elements and the document metadata; indexing chunks them, embeds the chunks and
+writes chunks, vectors and keyword tokens, so a document is searchable only once it is
+`ready`. The job's `app_tid` (the upload's id) is bound for the whole run, so every log
+line, KPI and SQL comment of this ingestion carries it.
 
 `documents.error` is shown to users, so it only ever holds one of the fixed messages
 below; the exception text goes to the log and `jobs.last_error`.
@@ -17,19 +18,25 @@ from collections import Counter
 
 from procurement_app.library.application.ports import (
     BlobStore,
+    ChunkRepository,
     ClaimedJob,
     DocumentGoneError,
     DocumentParser,
     DocumentRepository,
     ElementRepository,
+    Embedder,
     JobQueue,
+    KeywordIndex,
     ParseFailedError,
     ParseTimeoutError,
     ProgressCallback,
+    VectorIndex,
 )
 from procurement_app.library.application.published import blob_key
+from procurement_app.library.domain.chunking import chunk_elements
 from procurement_app.library.domain.models import (
     Document,
+    DocumentMetadata,
     DocumentStatus,
     Element,
     IllegalTransitionError,
@@ -94,17 +101,29 @@ class ProcessNextJob:
         parser: DocumentParser,
         elements: ElementRepository,
         blobs: BlobStore,
+        chunks: ChunkRepository,
+        vectors: VectorIndex,
+        keywords: KeywordIndex,
+        embedder: Embedder,
         telemetry: Telemetry | None = None,
         *,
         max_attempts: int,
+        chunk_max_chars: int = 1200,
+        chunk_overlap_chars: int = 200,
     ) -> None:
         self._documents = documents
         self._queue = queue
         self._parser = parser
         self._elements = elements
         self._blobs = blobs
+        self._chunks = chunks
+        self._vectors = vectors
+        self._keywords = keywords
+        self._embedder = embedder
         self._t = telemetry or NoopTelemetry()
         self._max_attempts = max_attempts
+        self._chunk_max_chars = chunk_max_chars
+        self._chunk_overlap_chars = chunk_overlap_chars
 
     def run_once(self) -> bool:
         """Process one job. False when there was nothing to do (the caller should wait)."""
@@ -155,7 +174,41 @@ class ProcessNextJob:
                 parsed.page_count,
             )
         document = self._save(document.start_indexing(parsed.page_count, metadata))
+        self._index(document, metadata, elements)
         self._save(document.mark_ready())
+
+    def _index(
+        self, document: Document, metadata: DocumentMetadata, elements: list[Element]
+    ) -> None:
+        """Chunk, embed and store. No elements means no chunks: the old ones are cleared and
+        the embedder is not called. Raises DocumentGoneError when the document is deleted
+        meanwhile (the chunk and vector rows reference it)."""
+        title = document.display_title
+        with measured(self._t, kpis.INGEST_STAGE_RUNS, kpis.INGEST_STAGE_DURATION, stage="chunk"):
+            chunks = chunk_elements(
+                document.id,
+                title,
+                elements,
+                max_chars=self._chunk_max_chars,
+                overlap_chars=self._chunk_overlap_chars,
+            )
+        with measured(self._t, kpis.INGEST_STAGE_RUNS, kpis.INGEST_STAGE_DURATION, stage="embed"):
+            vectors = self._embedder.embed_documents([c.embed_text for c in chunks])
+        gone = False
+        with measured(
+            self._t, kpis.INGEST_STAGE_RUNS, kpis.INGEST_STAGE_DURATION, stage="index"
+        ) as m:
+            try:
+                self._chunks.replace(document.id, chunks)
+                self._vectors.upsert(
+                    document.id, [c.id for c in chunks], vectors, self._embedder.model_name
+                )
+                self._keywords.index(document.id, chunks)
+            except DocumentGoneError:
+                m.outcome, gone = "cancelled", True
+        if gone:
+            raise DocumentGoneError(str(document.id))
+        logger.info("document %s: indexed %d chunks", document.id, len(chunks))
 
     def _parse(self, document: Document) -> ParsedDocument:
         """Run the parser with progress saved to the document. Raises DocumentGoneError when

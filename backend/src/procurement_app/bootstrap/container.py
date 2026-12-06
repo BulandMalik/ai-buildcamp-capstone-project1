@@ -29,10 +29,14 @@ from psycopg import Connection
 from psycopg_pool import ConnectionPool
 
 # The validated configuration (environment variables and backend/.env).
-from procurement_app.bootstrap.settings import Settings
+from procurement_app.bootstrap.catalog import LibraryCatalog
+from procurement_app.bootstrap.chat_models import build_chat_model
+from procurement_app.bootstrap.model_endpoints import build_embedder
+from procurement_app.bootstrap.observability import TraceCallbacks
+from procurement_app.bootstrap.settings import QaEngine, Settings, VectorStoreKind
 
 # The concrete KPI exporter for now: writes JSON log lines. Only bootstrap may import it.
-from procurement_app.bootstrap.telemetry import JsonLogTelemetry
+from procurement_app.bootstrap.telemetry import JsonLogTelemetry, ModelKpiCallback
 
 # Library context: adapters and use cases wired together below.
 # The parser runs Docling in a child process; this module never imports Docling itself.
@@ -40,9 +44,12 @@ from procurement_app.library.adapters.outbound.docling.isolated import IsolatedP
 from procurement_app.library.adapters.outbound.docling.options import docling_options
 from procurement_app.library.adapters.outbound.local.blob_store import LocalBlobStore
 from procurement_app.library.adapters.outbound.pdfium.inspector import PdfiumInspector
+from procurement_app.library.adapters.outbound.pgvector.vector_index import PgVectorIndex
+from procurement_app.library.adapters.outbound.postgres.chunks import PgChunkRepository
 from procurement_app.library.adapters.outbound.postgres.documents import PgDocumentRepository
 from procurement_app.library.adapters.outbound.postgres.elements import PgElementRepository
 from procurement_app.library.adapters.outbound.postgres.job_queue import PgJobQueue
+from procurement_app.library.adapters.outbound.postgres.keywords import PgKeywordIndex
 from procurement_app.library.application.documents import (
     DeleteDocument,
     GetDocument,
@@ -51,7 +58,16 @@ from procurement_app.library.application.documents import (
     ListElements,
     UploadDocument,
 )
+from procurement_app.library.application.embedding_check import CheckEmbeddingModel
 from procurement_app.library.application.ingestion import ProcessNextJob
+from procurement_app.library.application.published import ListReadyDocuments, SearchPassages
+from procurement_app.qa.adapters.outbound.langchain_chat_model import LangChainChatModel
+from procurement_app.qa.adapters.outbound.langgraph_assistant import LangGraphAssistant
+from procurement_app.qa.adapters.outbound.llm_scope_classifier import LlmScopeClassifier
+
+# Q&A context: the assistant port and the workflow engine.
+from procurement_app.qa.application.ports import Assistant
+from procurement_app.qa.application.workflow import WorkflowAssistant
 
 # The port (interface) that use cases depend on. The container stores an implementation of it.
 from procurement_app.shared.telemetry import Telemetry
@@ -69,6 +85,44 @@ class LibraryModule:
     delete_document: DeleteDocument
     list_elements: ListElements
     process_next_job: ProcessNextJob
+    # Hybrid search over ready documents: handed to the qa context's port in phase 4.
+    search_passages: SearchPassages
+    # Run once at startup (API lifespan, worker) after the pool is open.
+    check_embedding_model: CheckEmbeddingModel
+    # Catalog view (title, revision, pages) of ready documents, for the qa context.
+    list_ready: ListReadyDocuments
+
+
+# The Q&A context: one assistant, chosen by PROCUREMENT_QA_ENGINE.
+@dataclass(frozen=True, slots=True)
+class QaModule:
+    assistant: Assistant
+
+
+class UnsupportedVectorStoreError(ValueError):
+    """The configured vector store has no adapter yet (or cannot run with this setup)."""
+
+
+# The `vector(1024)` column of db/migrations/0003_chunks_vectors.sql.
+PGVECTOR_DIMENSION = 1024
+
+
+def build_vector_index(
+    settings: Settings, pool: ConnectionPool[Connection[Any]], telemetry: Telemetry
+) -> PgVectorIndex:
+    """The VectorIndex adapter for `PROCUREMENT_VECTOR_STORE`. Milvus, FAISS and Qdrant
+    arrive in build-plan phase 7; until then they stop startup with a clear error."""
+    if settings.vector_store is not VectorStoreKind.PGVECTOR:
+        raise UnsupportedVectorStoreError(
+            f"vector store '{settings.vector_store.value}' is not available yet; "
+            "use PROCUREMENT_VECTOR_STORE=pgvector"
+        )
+    if settings.embedding_dim != PGVECTOR_DIMENSION:
+        raise UnsupportedVectorStoreError(
+            f"the pgvector tables hold {PGVECTOR_DIMENSION}-dimensional vectors; "
+            f"set PROCUREMENT_EMBEDDING_DIM={PGVECTOR_DIMENSION} (got {settings.embedding_dim})"
+        )
+    return PgVectorIndex(pool, telemetry, dimension=settings.embedding_dim)
 
 
 def build_library(settings: Settings, telemetry: Telemetry) -> LibraryModule:
@@ -85,6 +139,10 @@ def build_library(settings: Settings, telemetry: Telemetry) -> LibraryModule:
     queue = PgJobQueue(pool, settings.stale_after_s, max_attempts=settings.job_max_attempts)
     blobs = LocalBlobStore(settings.blob_dir)
     elements = PgElementRepository(pool)
+    chunks = PgChunkRepository(pool)
+    keywords = PgKeywordIndex(pool)
+    vectors = build_vector_index(settings, pool, telemetry)
+    embedder = build_embedder(settings, telemetry)
     # Raises UnsupportedOcrEngineError (a clear startup error) for OCR engines the parser
     # cannot run yet (vision_llm, azure_document_intelligence).
     parser = IsolatedParser(
@@ -117,9 +175,57 @@ def build_library(settings: Settings, telemetry: Telemetry) -> LibraryModule:
             parser,
             elements,
             blobs,
+            chunks,
+            vectors,
+            keywords,
+            embedder,
             telemetry,
             max_attempts=settings.job_max_attempts,
+            chunk_max_chars=settings.chunk_max_chars,
+            chunk_overlap_chars=settings.chunk_overlap_chars,
         ),
+        search_passages=SearchPassages(
+            embedder,
+            vectors,
+            keywords,
+            chunks,
+            documents,
+            candidates=settings.retrieval_candidates,
+            telemetry=telemetry,
+        ),
+        check_embedding_model=CheckEmbeddingModel(vectors, embedder),
+        list_ready=ListReadyDocuments(documents),
+    )
+
+
+def build_qa(settings: Settings, library: LibraryModule, telemetry: Telemetry) -> QaModule:
+    """The assistant. Engine `agent` (default): LangGraph with tools. Engine `workflow`: a
+    fixed retrieve-then-answer pipeline. Both share the scope classifier, the search and the
+    final citation gate, and both trace to Langfuse when it is enabled."""
+    llm = build_chat_model(settings)
+    callbacks = TraceCallbacks(settings, [ModelKpiCallback(telemetry, settings.llm_provider.value)])
+    scope = LlmScopeClassifier(llm)
+    catalog = LibraryCatalog(library.list_ready)
+    if settings.qa_engine is QaEngine.WORKFLOW:
+        return QaModule(
+            WorkflowAssistant(
+                model=LangChainChatModel(llm, callbacks),
+                scope=scope,
+                passages=library.search_passages,
+                catalog=catalog,
+                telemetry=telemetry,
+            )
+        )
+    return QaModule(
+        LangGraphAssistant(
+            llm=llm,
+            scope=scope,
+            passages=library.search_passages,
+            catalog=catalog,
+            telemetry=telemetry,
+            max_tool_rounds=settings.agent_max_tool_rounds,
+            callbacks_for=callbacks,
+        )
     )
 
 
@@ -131,8 +237,9 @@ class Container:
     settings: Settings
     # One telemetry instance, shared by every use case and adapter that records KPIs.
     telemetry: Telemetry
-    # One field per context: library now, qa (phase 4) and diagram (phase 6) later.
+    # One field per context: library, qa now; diagram (phase 6) later.
     library: LibraryModule
+    qa: QaModule
 
 
 # Composition root entry point: creates the adapters and returns the container.
@@ -142,6 +249,10 @@ def build_container(settings: Settings | None = None) -> Container:
     # Settings() reads the environment when no Settings object is given.
     settings = settings or Settings()
     telemetry = JsonLogTelemetry()
+    library = build_library(settings, telemetry)
     return Container(
-        settings=settings, telemetry=telemetry, library=build_library(settings, telemetry)
+        settings=settings,
+        telemetry=telemetry,
+        library=library,
+        qa=build_qa(settings, library, telemetry),
     )

@@ -15,13 +15,16 @@ from procurement_app.bootstrap.container import Container, build_container
 from procurement_app.bootstrap.main import create_app
 from procurement_app.bootstrap.settings import Settings
 from procurement_app.library.adapters.outbound.local.blob_store import LocalBlobStore
+from procurement_app.library.adapters.outbound.pgvector.vector_index import PgVectorIndex
+from procurement_app.library.adapters.outbound.postgres.chunks import PgChunkRepository
 from procurement_app.library.adapters.outbound.postgres.documents import PgDocumentRepository
 from procurement_app.library.adapters.outbound.postgres.elements import PgElementRepository
 from procurement_app.library.adapters.outbound.postgres.job_queue import PgJobQueue
+from procurement_app.library.adapters.outbound.postgres.keywords import PgKeywordIndex
 from procurement_app.library.application.ingestion import ProcessNextJob
 from procurement_app.library.domain.models import Element, ElementKind, ParsedDocument
 from procurement_app.shared.kernel import BBox, Provenance
-from tests.fakes import FakeParser
+from tests.fakes import FakeEmbedder, FakeParser
 from tests.integration.conftest import MIGRATIONS
 from tests.pdfs import make_encrypted_pdf, make_pdf
 
@@ -32,7 +35,7 @@ pytestmark = pytest.mark.integration
 def container(database_url: str, make_schema: Callable[[], str], tmp_path: Path) -> Container:
     schema = make_schema()
     separator = "&" if "?" in database_url else "?"
-    scoped_url = f"{database_url}{separator}options={quote(f'-c search_path={schema}')}"
+    scoped_url = f"{database_url}{separator}options={quote(f'-c search_path={schema},public')}"
     built = build_container(
         Settings(
             database_url=scoped_url,
@@ -60,6 +63,10 @@ def container(database_url: str, make_schema: Callable[[], str], tmp_path: Path)
         parser,
         PgElementRepository(pool),
         LocalBlobStore(built.settings.blob_dir),
+        PgChunkRepository(pool),
+        PgVectorIndex(pool, built.telemetry),
+        PgKeywordIndex(pool),
+        FakeEmbedder(dim=1024),
         built.telemetry,
         max_attempts=built.settings.job_max_attempts,
     )
@@ -147,4 +154,8 @@ def test_a_second_startup_applies_no_migrations_and_keeps_data(
 
     with container.library.pool.connection() as conn:
         rows = conn.execute("SELECT filename FROM schema_migrations").fetchall()
-    assert rows == [("0001_documents_jobs.sql",), ("0002_parsing.sql",)]
+    assert sorted(rows) == [
+        ("0001_documents_jobs.sql",),
+        ("0002_parsing.sql",),
+        ("0003_chunks_vectors.sql",),
+    ]

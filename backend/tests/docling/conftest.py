@@ -22,9 +22,13 @@ from procurement_app.library.application.ingestion import ProcessNextJob
 from procurement_app.library.domain.models import Document, ParsedDocument, StoredElement
 from tests.fakes import (
     FakeBlobStore,
+    FakeChunkRepository,
     FakeDocumentRepository,
     FakeElementRepository,
+    FakeEmbedder,
     FakeJobQueue,
+    FakeKeywordIndex,
+    FakeVectorIndex,
     RecordingTelemetry,
 )
 
@@ -76,7 +80,17 @@ def run_worker(pdf: Path, ocr_mode: str = "auto", ocr_engine: str = "rapidocr") 
     blobs = _FileBlobs(root=pdf.parent)
     blobs.pdf = pdf
     worker = ProcessNextJob(
-        repo, queue, parser, elements, blobs, RecordingTelemetry(), max_attempts=1
+        repo,
+        queue,
+        parser,
+        elements,
+        blobs,
+        FakeChunkRepository(repo),
+        FakeVectorIndex(repo),
+        FakeKeywordIndex(),
+        FakeEmbedder(),
+        RecordingTelemetry(),
+        max_attempts=1,
     )
     doc = Document.register(uuid4(), pdf.name, uuid4().hex * 2, datetime.now(UTC))
     repo.save(doc)

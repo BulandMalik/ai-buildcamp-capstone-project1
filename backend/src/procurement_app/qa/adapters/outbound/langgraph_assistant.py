@@ -64,7 +64,7 @@ ENGINE = "agent"
 CallbacksFor = Callable[[str], Sequence[BaseCallbackHandler]]
 
 
-def _no_callbacks(app_tid: str) -> Sequence[BaseCallbackHandler]:
+def no_callbacks(app_tid: str) -> Sequence[BaseCallbackHandler]:
     return ()
 
 
@@ -149,7 +149,7 @@ class LangGraphAssistant:
         top_k: int = 8,
         max_tool_rounds: int = 4,
         telemetry: Telemetry | None = None,
-        callbacks_for: CallbacksFor = _no_callbacks,
+        callbacks_for: CallbacksFor = no_callbacks,
     ) -> None:
         self._llm = llm
         self._scope = scope

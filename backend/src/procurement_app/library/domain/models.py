@@ -146,6 +146,11 @@ class Document:
     def is_searchable(self) -> bool:
         return self.status is DocumentStatus.READY
 
+    @property
+    def display_title(self) -> str:
+        """The name shown to people and written into chunk headers: part family or filename."""
+        return self.metadata.part_family or self.filename
+
 
 class ElementKind(StrEnum):
     HEADING = "heading"

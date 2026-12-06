@@ -181,8 +181,11 @@ def test_parse_kpis_pages_and_elements_are_recorded_without_ids() -> None:
     env.worker.run_once()
 
     t = env.telemetry
-    assert t.labels_of(kpis.INGEST_STAGE_RUNS) == [{"stage": "parse", "outcome": "success"}]
-    assert t.labels_of(kpis.INGEST_STAGE_DURATION) == [{"stage": "parse"}]
+    stages = ["parse", "chunk", "embed", "index"]
+    assert t.labels_of(kpis.INGEST_STAGE_RUNS) == [
+        {"stage": stage, "outcome": "success"} for stage in stages
+    ]
+    assert t.labels_of(kpis.INGEST_STAGE_DURATION) == [{"stage": stage} for stage in stages]
     pages = {m["ocr"]: v for n, v, m in t.records if n == kpis.INGEST_PAGES.name}
     assert pages == {"true": 1, "false": 2}
     counted = {

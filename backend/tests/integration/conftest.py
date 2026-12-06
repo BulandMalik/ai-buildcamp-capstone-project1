@@ -37,7 +37,8 @@ def database_url() -> str:
 
 
 def _search_path(schema: str) -> str:
-    return f"-c search_path={schema}"
+    # `public` stays on the path: db/init installs the `vector` extension there.
+    return f"-c search_path={schema},public"
 
 
 @pytest.fixture(scope="session")

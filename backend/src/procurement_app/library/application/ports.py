@@ -148,18 +148,32 @@ class ChunkRepository(Protocol):
 
 
 class VectorIndex(Protocol):
+    """Ids and vectors only. Every adapter passes `tests/vector_index_contract.py`."""
+
     def upsert(
         self,
         document_id: UUID,
         chunk_ids: Sequence[UUID],
         vectors: Sequence[Sequence[float]],
         embedding_model: str,
-    ) -> None: ...
+    ) -> None:
+        """Replace all vectors of the document (delete, then insert), so a re-run is
+        idempotent. `embedding_model` is stored with them.
+
+        Raises ValueError when `chunk_ids` and `vectors` differ in length and
+        DocumentGoneError when the document no longer exists.
+        """
+        ...
 
     def delete_document(self, document_id: UUID) -> None: ...
 
     def search(self, vector: Sequence[float], document_ids: Sequence[UUID], limit: int) -> Ranked:
-        """Nearest chunks among `document_ids` only."""
+        """Nearest chunks among `document_ids` only, best (highest cosine similarity)
+        first. No documents or `limit < 1` give an empty list."""
+        ...
+
+    def embedding_models(self) -> set[str]:
+        """The embedding models the stored vectors were made with (empty when none)."""
         ...
 
 

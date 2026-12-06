@@ -16,7 +16,8 @@ from procurement_app.shared.telemetry import bind_app_tid, new_app_tid
 
 SRC = Path(__file__).resolve().parents[3] / "src" / "procurement_app"
 POSTGRES_ADAPTERS = sorted((SRC / "library/adapters/outbound/postgres").glob("*.py"))
-SQL_MODULES = [*POSTGRES_ADAPTERS, SRC / "bootstrap" / "migrations.py"]
+PGVECTOR_ADAPTERS = sorted((SRC / "library/adapters/outbound/pgvector").glob("*.py"))
+SQL_MODULES = [*POSTGRES_ADAPTERS, *PGVECTOR_ADAPTERS, SRC / "bootstrap" / "migrations.py"]
 
 
 def _unwrapped_executes(source: str) -> list[int]:
@@ -39,7 +40,15 @@ def _unwrapped_executes(source: str) -> list[int]:
 
 def test_the_checker_sees_the_modules_it_should() -> None:
     names = {p.name for p in SQL_MODULES}
-    assert {"documents.py", "job_queue.py", "sql.py", "migrations.py"} <= names
+    assert {
+        "documents.py",
+        "job_queue.py",
+        "sql.py",
+        "migrations.py",
+        "chunks.py",
+        "keywords.py",
+        "vector_index.py",
+    } <= names
     execute_calls = sum(source.count(".execute(") for source in map(Path.read_text, SQL_MODULES))
     assert execute_calls >= 10
 

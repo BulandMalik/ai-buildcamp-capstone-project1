@@ -45,6 +45,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     pool.open(wait=True, timeout=30)
     logger.info("worker started")
     try:
+        container.library.check_embedding_model.execute()  # logs an ERROR on a model mismatch
         run_worker(container.library.process_next_job, stop, settings.worker_poll_interval_s)
     finally:
         pool.close()

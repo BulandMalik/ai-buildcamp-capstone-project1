@@ -7,6 +7,7 @@ so a port change breaks the fake at type-check time.
 from __future__ import annotations
 
 import hashlib
+import math
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -79,7 +80,7 @@ class FakeEmbedder:
     def _vec(self, text: str) -> list[float]:
         self.calls += 1
         digest = hashlib.sha256(text.encode()).digest()
-        return [b / 255 for b in digest[: self.dim]]
+        return [digest[i % len(digest)] / 255 for i in range(self.dim)]
 
     def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
         return [self._vec(t) for t in texts]
@@ -146,9 +147,15 @@ class FakeElementRepository:
 
 @dataclass
 class FakeChunkRepository:
+    """Same contract as PgChunkRepository. With `documents` set, replacing the chunks of a
+    document that is not in it raises DocumentGoneError (the foreign key)."""
+
+    documents: FakeDocumentRepository | None = None
     chunks: dict[UUID, Chunk] = field(default_factory=dict)
 
     def replace(self, document_id: UUID, chunks: Sequence[Chunk]) -> None:
+        if self.documents is not None and self.documents.get(document_id) is None:
+            raise library_ports.DocumentGoneError(str(document_id))
         self.delete_document(document_id)
         self.chunks.update({c.id: c for c in chunks})
 
@@ -161,9 +168,15 @@ class FakeChunkRepository:
 
 @dataclass
 class FakeVectorIndex:
-    """Brute-force dot-product search: the same contract a FAISS flat index gives."""
+    """Brute-force cosine search, like the pgvector adapter. Passes the shared contract.
 
+    With `documents` set, upserting for a document that is not in it raises
+    DocumentGoneError (the foreign key of the Postgres adapter).
+    """
+
+    documents: FakeDocumentRepository | None = None
     rows: dict[UUID, tuple[UUID, list[float]]] = field(default_factory=dict)
+    models: dict[UUID, str] = field(default_factory=dict)  # document id -> embedding model
 
     def upsert(
         self,
@@ -174,22 +187,35 @@ class FakeVectorIndex:
     ) -> None:
         if len(chunk_ids) != len(vectors):
             raise ValueError("chunk_ids and vectors differ in length")
+        if self.documents is not None and self.documents.get(document_id) is None:
+            raise library_ports.DocumentGoneError(str(document_id))
+        self.delete_document(document_id)
         self.rows.update(
             {i: (document_id, list(v)) for i, v in zip(chunk_ids, vectors, strict=True)}
         )
+        if chunk_ids:
+            self.models[document_id] = embedding_model
 
     def delete_document(self, document_id: UUID) -> None:
         self.rows = {k: r for k, r in self.rows.items() if r[0] != document_id}
+        self.models.pop(document_id, None)
 
     def search(
         self, vector: Sequence[float], document_ids: Sequence[UUID], limit: int
     ) -> list[tuple[UUID, float]]:
         scored = [
-            (cid, sum(a * b for a, b in zip(vector, v, strict=False)))
-            for cid, (doc, v) in self.rows.items()
-            if doc in document_ids
+            (cid, _cosine(vector, v)) for cid, (doc, v) in self.rows.items() if doc in document_ids
         ]
-        return sorted(scored, key=lambda s: s[1], reverse=True)[:limit]
+        return sorted(scored, key=lambda s: s[1], reverse=True)[: max(0, limit)]
+
+    def embedding_models(self) -> set[str]:
+        return set(self.models.values())
+
+
+def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b, strict=False))
+    norm = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+    return dot / norm if norm else 0.0
 
 
 @dataclass
