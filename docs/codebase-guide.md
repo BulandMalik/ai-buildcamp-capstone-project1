@@ -1,6 +1,6 @@
 # Codebase guide: what each file in frontend/, backend/ and db/ does
 
-Status: phase 1 done (2026-12-02): upload, registry, blob storage, job queue, worker skeleton.
+Status: phase 1 done (2026-12-02): upload, registry, blob storage, job queue, worker skeleton. Phase 2 implemented (2026-12-04), awaiting the tester and security gates: Docling parsing in a child process, elements and metadata stored, `GET /api/documents/{id}/elements`.
 Files marked **(phase N)** are placeholders that
 the build plan fills in. Design reasons live in `docs/architecture.md`; this guide
 says *where things are*. Keep it current when a phase adds files.
@@ -48,9 +48,9 @@ primitives, typed event bus). See architecture section 4.4.
 
 | File | What it does |
 |------|--------------|
-| `pyproject.toml` | Package definition and dependencies (FastAPI, psycopg, pgvector, LangGraph, langchain-openai, Langfuse; Docling in the `worker` extra; dev tools in the `dev` group) plus ruff, mypy and pytest settings |
+| `pyproject.toml` | Package definition and dependencies (FastAPI, psycopg, pgvector, LangGraph, langchain-openai, Langfuse; Docling in the `worker` extra; dev tools in the `dev` group, including `docling-core` for the translation tests) plus ruff, mypy and pytest settings |
 | `uv.lock` | Exact versions of every Python dependency; `uv sync` installs exactly these; `pip-audit` scans it |
-| `Dockerfile` | One file, two images: `api` (small, no PyTorch) and `worker` (Docling with its models downloaded at build time). Runs as a non-root user; copies `db/migrations` into the image |
+| `Dockerfile` | One file, two images: `api` (small, no PyTorch) and `worker` (Docling, Tesseract CLI, and the layout, table and OCR models downloaded at build time; `HF_HUB_OFFLINE=1`). Runs as a non-root user; copies `db/migrations` into the image |
 | `.env.example` | All `PROCUREMENT_*` settings: model provider and keys, retrieval, ingestion and OCR, assistant, tracing, log level |
 | `README.md` | Short how-to for working inside `backend/` |
 
@@ -85,18 +85,22 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 |------|--------------|
 | `domain/upload.py` | Upload rules with no I/O: `check_pdf_bytes` (empty, size, `%PDF-` magic bytes), `display_filename` (basename only, safe to show), and the rejection errors (`NotAPdfError`, `FileTooLargeError`, `EncryptedPdfError`, `TooManyPagesError`, `CorruptPdfError`) |
 | `domain/models.py` | `Document` aggregate with its lifecycle (queued → parsing → indexing → ready, or failed) and the rules for each step (it also carries the upload's `created_app_tid` and `page_count`); `Element` (a parsed piece: text, table, figure); `Chunk`; `FigureDescription` (vision-model text, marked approximate) |
+| `domain/parsing.py` | The pure rules that clean parser output, run in a fixed order by ingestion: `extract_metadata` (revision, document number, date, part family, manufacturer), `drop_page_furniture`, `merge_continued_tables`, `attach_footnotes` (row notes), `strip_nul`, `keep_valid`; and `remap_symbol` (Adobe Symbol font: m to µ, W to Ω, q to θ) |
+| `domain/element_json.py` | Elements, boxes and tables as JSON and back, re-validated through the domain constructors; used for the child process result and for `jsonb` columns |
 | `domain/retrieval.py` | `reciprocal_rank_fusion()`: merges the vector and keyword rankings into one list |
 | `application/ports.py` | Interfaces the library needs: parser, embedder, image describer, page renderer, PDF inspector, document and chunk repositories, vector index, keyword index, job queue (`ClaimedJob` carries the upload's app_tid), blob store |
 | `application/documents.py` | Registry use cases: `UploadDocument` (validate, SHA-256 dedupe, blob, row, job; cleans up after a failure; records `documents.uploads`), `ListDocuments`, `GetDocument`, `GetDocumentFile`, `DeleteDocument` |
-| `application/ingestion.py` | `ProcessNextJob`: claims one job, binds its app_tid, walks the document to `ready` (the real parsing arrives in phases 2 and 3), retries once, gives up on jobs whose worker died on every attempt, records `jobs`. `documents.error` only gets fixed user-safe messages; exception text goes to the log and `jobs.last_error` |
+| `application/ingestion.py` | `ProcessNextJob`: claims one job, binds its app_tid, parses the PDF (saving page progress), cleans and stores the elements and metadata, walks the document `queued → parsing → indexing → ready` (chunking and indexing arrive in phase 3), records the parse KPIs, retries once (a parse timeout or crash is final), gives up on jobs whose worker died on every attempt, records `jobs`. `documents.error` only gets fixed user-safe messages; exception text goes to the log and `jobs.last_error` |
 | `application/published.py` | What other contexts may call: `SearchPassages` (hybrid search over ready documents, records search KPIs) and `DocumentFiles` (path of a document's PDF) |
-| `adapters/inbound/http.py` | `POST/GET/DELETE /api/documents`, `GET /api/documents/{id}` and `/file`; maps rejections to 400/413 and unknown ids to 404 |
+| `adapters/inbound/http.py` | `POST/GET/DELETE /api/documents`, `GET /api/documents/{id}` (with `metadata` and `progress`), `/file` and `/elements` (filters `page`, `kind`); maps rejections to 400/413 and unknown ids to 404 |
 | `adapters/inbound/worker.py` | `run_worker`: polls for jobs until a stop event is set |
 | `adapters/outbound/local/blob_store.py` | `LocalBlobStore`: PDFs on disk under `documents/<id>.pdf`, atomic writes, rejects keys that escape the root |
 | `adapters/outbound/pdfium/inspector.py` | `PdfiumInspector`: page count and encryption flag; corrupt or password-protected files raise the rejection errors |
 | `adapters/outbound/pdfium/lock.py` | `PDFIUM_LOCK`: PDFium is not thread-safe, so every pypdfium2 call in the process holds this one lock |
 | `adapters/outbound/postgres/sql.py` | `sql()`: the only way SQL reaches psycopg; prefixes the `app_tid` comment |
-| `adapters/outbound/postgres/documents.py` | `PgDocumentRepository`: whole-aggregate upsert, lookups, delete; a duplicate SHA-256 becomes `DuplicateDocumentError` |
+| `adapters/outbound/docling/` | The parser adapter. `isolated.py`: `IsolatedParser` runs one child process per document (argv list, scrubbed environment, time limit, process-group kill, progress polling). `options.py`: settings to plain options. `codec.py`: child result as size-capped JSON. `geometry.py`: the one place Docling boxes become normalized boxes. `translate.py`: Docling document to elements (needs `docling-core` only; unit-tested). `converter.py`: runs Docling itself, a few pages at a time (child only) |
+| `adapters/outbound/postgres/elements.py` | `PgElementRepository`: replaces a document's elements in one transaction, lists them in reading order with page and kind filters |
+| `adapters/outbound/postgres/documents.py` | `PgDocumentRepository`: whole-aggregate upsert, `update` for progress that never re-creates a deleted row, lookups, delete; a duplicate SHA-256 becomes `DuplicateDocumentError` |
 | `adapters/outbound/postgres/job_queue.py` | `PgJobQueue`: enqueue, `FOR UPDATE SKIP LOCKED` claim (also reclaims abandoned jobs that have attempts left), `fail_abandoned` (abandoned jobs with no attempts left), complete, fail |
 | `adapters/outbound/` (later) | **(phases 2 to 3, 7)** pgvector and later Milvus index, Postgres full-text search, Docling parser, OCR engines, pypdfium2 renderer, OpenAI-compatible embedder and image describer |
 
@@ -133,6 +137,7 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 | `container.py` | Composition root: creates adapters from settings (the Postgres pool is built closed, so building never connects) and passes one context's published use cases into another's ports |
 | `migrations.py` | `run_migrations`: applies new `db/migrations/NNNN_*.sql` files under a Postgres advisory lock, each in its own transaction, recorded in `schema_migrations` |
 | `main.py` | API entry point: `uvicorn ... main:create_app --factory`; its lifespan runs the migrations and opens the pool |
+| `parse_child.py` | The child process entry point (`python -m procurement_app.bootstrap.parse_child`): runs Docling on one PDF and writes JSON files; the API never imports it |
 | `worker.py` | Worker entry point: `python -m procurement_app.bootstrap.worker`; runs the migrations, polls for jobs, stops cleanly on SIGTERM |
 
 #### evaluation/ (tooling for `make eval`, not a context)
@@ -157,6 +162,11 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 | `unit/library/test_upload_rules.py` | Magic bytes, size, safe display names, and the new `Document` fields |
 | `unit/library/test_upload.py` | `UploadDocument` and the other registry use cases with fakes: accepted, duplicate, race, rejections, cleanup, KPIs |
 | `unit/library/test_ingestion.py` | `ProcessNextJob`: lifecycle, app_tid binding, retry then failure, crash recovery, KPIs |
+| `unit/library/test_ingestion_parsing.py` | What the worker does with the parser: stored elements and metadata, progress, timeouts and crashes, deletion mid-parse, KPIs |
+| `unit/library/test_parsing_rules.py` | The pure parsing rules on synthetic elements |
+| `unit/library/test_docling_support.py`, `test_docling_translate.py`, `test_isolated_parser.py` | Geometry, options, the JSON codec; Docling document to elements (docling-core only); the child process wrapper against scripted children, and the child entry point |
+| `unit/library/test_parser_pdfs.py` | The synthetic PDFs (raster label, scanned page) used by the real-parser tests |
+| `docling/` | Real Docling on the fixtures and synthetic PDFs (`make test-parser`; skipped by default, needs the `worker` extra and the model files) |
 | `unit/library/test_documents_api.py` | The HTTP routes with fake-backed use cases, real pdfium and a real blob folder |
 | `unit/library/test_local_blob_store.py`, `test_pdfium_inspector.py`, `test_worker_loop.py` | The local blob adapter (including path escapes), the pdfium adapter, and the worker loop |
 | `unit/library/test_sql_comment_usage.py` | Reads the source to prove every SQL statement goes through `sql()` (the app_tid comment) |
@@ -186,6 +196,7 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 | `.env.example` | Postgres server options (initdb arguments, time zone). Credentials are in the root `.env` |
 | `init/00-extensions.sql` | Enables the `vector` (pgvector) extension; runs once, when the database volume is first created |
 | `migrations/README.md` | Rules for schema migrations; the API and the worker apply new files at startup |
+| `migrations/0002_parsing.sql` | Metadata columns on `documents` and the `elements` table (reading order, pages, normalized boxes as `jsonb`, tables as `jsonb`) |
 | `migrations/0001_documents_jobs.sql` | The `documents` and `jobs` tables (statuses, `app_tid` columns, unique SHA-256, cascade delete, queued-job index) |
 
 The database itself runs in the `db` container (`pgvector/pgvector:pg17`); its data

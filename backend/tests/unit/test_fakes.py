@@ -8,15 +8,22 @@ from uuid import uuid4
 
 import pytest
 
-from procurement_app.library.domain.models import Document, ElementKind, ParsedDocument
+from procurement_app.library.application.ports import DocumentGoneError
+from procurement_app.library.domain.models import (
+    Document,
+    Element,
+    ElementKind,
+    ParsedDocument,
+)
 from procurement_app.qa.domain.models import ChatMessage
-from procurement_app.shared.kernel import BBox
+from procurement_app.shared.kernel import BBox, Provenance
 from tests.conftest import make_passage
 from tests.fakes import (
     FakeBlobStore,
     FakeChatModel,
     FakeChunkRepository,
     FakeDocumentRepository,
+    FakeElementRepository,
     FakeEmbedder,
     FakeFileLocator,
     FakeImageDescriber,
@@ -110,3 +117,31 @@ def test_qa_and_diagram_fakes(tmp_path: Path) -> None:
     assert r.render_region(tmp_path, 1, box, 220).startswith(b"\x89PNG")
     assert r.words_in_region(tmp_path, 1, box) == "CLK"
     assert FakeVisionModel().ask(b"", "q", "") == "Pin 6 is CLK."
+
+
+def test_element_and_parser_fakes_follow_the_port_contract(new_document: Document) -> None:
+    box = Provenance(2, BBox(0, 0, 1, 1))
+    docs = FakeDocumentRepository()
+    elements = FakeElementRepository(docs)
+    docs.save(new_document)
+    kept = [Element(ElementKind.TEXT, "a", (box,)), Element(ElementKind.TABLE, "b", (box,))]
+
+    elements.replace(new_document.id, kept)
+    assert [s.element for s in elements.list(new_document.id)] == kept
+    assert [s.element.text for s in elements.list(new_document.id, page=2)] == ["a", "b"]
+    assert elements.list(new_document.id, page=1) == []
+    only = elements.list(new_document.id, kinds=frozenset({ElementKind.TABLE}))
+    assert [s.element.text for s in only] == ["b"]
+    elements.replace(new_document.id, [])
+    assert elements.list(new_document.id) == []
+
+    docs.delete(new_document.id)
+    with pytest.raises(DocumentGoneError):
+        elements.replace(new_document.id, kept)
+
+    parser = FakeParser(ParsedDocument(2, ()), progress=[(1, 2)])
+    seen: list[tuple[int, int]] = []
+    parser.parse(Path("x.pdf"), lambda done, total: seen.append((done, total)))
+    assert seen == [(1, 2)] and parser.paths == [Path("x.pdf")]
+    with pytest.raises(KeyError):
+        FakeParser(ParsedDocument(1, ()), error=KeyError("boom")).parse(Path("x.pdf"))

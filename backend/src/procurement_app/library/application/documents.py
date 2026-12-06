@@ -18,11 +18,12 @@ from procurement_app.library.application.ports import (
     BlobStore,
     DocumentRepository,
     DuplicateDocumentError,
+    ElementRepository,
     JobQueue,
     PdfInspector,
 )
 from procurement_app.library.application.published import DocumentNotFoundError, blob_key
-from procurement_app.library.domain.models import Document
+from procurement_app.library.domain.models import Document, ElementKind, StoredElement
 from procurement_app.library.domain.upload import (
     EncryptedPdfError,
     TooManyPagesError,
@@ -170,6 +171,24 @@ class GetDocument:
         if document is None:
             raise DocumentNotFoundError(str(document_id))
         return document
+
+
+class ListElements:
+    """The parsed elements of a document, optionally of one page and/or some kinds."""
+
+    def __init__(self, documents: DocumentRepository, elements: ElementRepository) -> None:
+        self._documents = documents
+        self._elements = elements
+
+    def execute(
+        self,
+        document_id: UUID,
+        page: int | None = None,
+        kinds: frozenset[ElementKind] | None = None,
+    ) -> list[StoredElement]:
+        if self._documents.get(document_id) is None:
+            raise DocumentNotFoundError(str(document_id))
+        return self._elements.list(document_id, page, kinds)
 
 
 @dataclass(frozen=True, slots=True)

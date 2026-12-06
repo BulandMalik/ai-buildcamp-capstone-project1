@@ -29,6 +29,9 @@ INGEST_STAGE_RUNS = _kpi(
 )
 INGEST_STAGE_DURATION = _kpi("ingestion.stage.duration", H, "s", "Stage duration", "stage")
 INGEST_PAGES = _kpi("ingestion.pages", C, "1", "Pages parsed", "ocr")
+INGEST_ELEMENTS = _kpi(
+    "ingestion.elements", C, "1", "Elements stored by the parser", "kind", "source"
+)
 INGEST_FIGURES = _kpi("ingestion.figures", C, "1", "Figures enriched", "outcome")
 JOBS = _kpi("jobs", C, "1", "Worker jobs: success | failure | retried", "kind", "outcome")
 

@@ -1,8 +1,9 @@
 """Worker use case: claim one ingestion job and walk its document through the lifecycle.
 
-Phase 1 has no parser yet, so the walk goes straight to `ready`; phases 2 and 3 add the
-real work between the transitions. The job's `app_tid` (the upload's id) is bound for the
-whole run, so every log line, KPI and SQL comment of this ingestion carries it.
+queued -> parsing (the parser runs, progress is saved) -> indexing -> ready. Phase 2 stores
+the parsed elements and the document metadata; the `indexing` step is still a no-op until
+phase 3 adds chunking and embeddings. The job's `app_tid` (the upload's id) is bound for
+the whole run, so every log line, KPI and SQL comment of this ingestion carries it.
 
 `documents.error` is shown to users, so it only ever holds one of the fixed messages
 below; the exception text goes to the log and `jobs.last_error`.
@@ -11,19 +12,45 @@ below; the exception text goes to the log and `jobs.last_error`.
 from __future__ import annotations
 
 import logging
+import math
+from collections import Counter
 
-from procurement_app.library.application.ports import ClaimedJob, DocumentRepository, JobQueue
+from procurement_app.library.application.ports import (
+    BlobStore,
+    ClaimedJob,
+    DocumentGoneError,
+    DocumentParser,
+    DocumentRepository,
+    ElementRepository,
+    JobQueue,
+    ParseFailedError,
+    ParseTimeoutError,
+    ProgressCallback,
+)
+from procurement_app.library.application.published import blob_key
 from procurement_app.library.domain.models import (
     Document,
     DocumentStatus,
+    Element,
     IllegalTransitionError,
+    ParsedDocument,
+)
+from procurement_app.library.domain.parsing import (
+    attach_footnotes,
+    drop_page_furniture,
+    extract_metadata,
+    keep_valid,
+    merge_continued_tables,
+    strip_nul,
 )
 from procurement_app.shared import kpis
+from procurement_app.shared.kernel import ContentSource
 from procurement_app.shared.telemetry import (
     NoopTelemetry,
     Outcome,
     Telemetry,
     bind_app_tid,
+    measured,
     new_app_tid,
 )
 
@@ -35,6 +62,7 @@ MAX_ERROR_CHARS = 500
 INTERNAL_ERROR = "processing failed because of an internal error"
 CHANGED_DURING_PROCESSING = "the document changed while it was being processed"
 STORAGE_ERROR = "processing failed because storage or the database was unavailable"
+PARSE_FAILED = "the PDF could not be parsed"
 WORKER_STOPPED = "processing stopped unexpectedly on every attempt; the file was not processed"
 WORKER_STOPPED_ERROR_TYPE = "WorkerStopped"  # KPI error_type for jobs given up after crashes
 
@@ -43,9 +71,19 @@ def user_message(exc: Exception) -> str:
     """The fixed, user-safe text stored in `documents.error` for a failure."""
     if isinstance(exc, IllegalTransitionError):
         return CHANGED_DURING_PROCESSING
+    if isinstance(exc, ParseTimeoutError):
+        minutes = max(1, math.ceil(exc.timeout_s / 60))
+        unit = "minute" if minutes == 1 else "minutes"
+        return f"parsing took longer than {minutes} {unit} and was stopped"
+    if isinstance(exc, ParseFailedError):
+        return PARSE_FAILED
     if isinstance(exc, OSError):  # includes ConnectionError and file errors
         return STORAGE_ERROR
     return INTERNAL_ERROR
+
+
+# The same file fails the same way, so these end the job at once instead of being retried.
+_FINAL_ERRORS = (ParseTimeoutError, ParseFailedError)
 
 
 class ProcessNextJob:
@@ -53,12 +91,18 @@ class ProcessNextJob:
         self,
         documents: DocumentRepository,
         queue: JobQueue,
+        parser: DocumentParser,
+        elements: ElementRepository,
+        blobs: BlobStore,
         telemetry: Telemetry | None = None,
         *,
         max_attempts: int,
     ) -> None:
         self._documents = documents
         self._queue = queue
+        self._parser = parser
+        self._elements = elements
+        self._blobs = blobs
         self._t = telemetry or NoopTelemetry()
         self._max_attempts = max_attempts
 
@@ -84,6 +128,9 @@ class ProcessNextJob:
         logger.info("ingesting document %s (attempt %d)", document.id, job.attempts)
         try:
             self._ingest(document)
+        except DocumentGoneError:
+            logger.info("document %s was deleted while it was processed", document.id)
+            self._queue.complete(job.job_id)
         except Exception as exc:
             self._record_failure(job, exc)
         else:
@@ -93,10 +140,76 @@ class ProcessNextJob:
 
     def _ingest(self, document: Document) -> None:
         document = self._save(_restart(document).start_parsing())
-        if document.page_count is None:
-            raise ValueError("the document has no page count")
-        document = self._save(document.start_indexing(document.page_count))
+        parsed = self._parse(document)
+        metadata = extract_metadata(strip_nul(list(parsed.elements)))
+        elements = self._clean(parsed)
+        if not elements:
+            logger.warning("document %s: the parser found no elements", document.id)
+        self._elements.replace(document.id, elements)
+        self._count_results(parsed.page_count, elements)
+        if document.page_count not in (None, parsed.page_count):
+            logger.warning(
+                "document %s: the upload check counted %s pages, the parser %d; using the parser's",
+                document.id,
+                document.page_count,
+                parsed.page_count,
+            )
+        document = self._save(document.start_indexing(parsed.page_count, metadata))
         self._save(document.mark_ready())
+
+    def _parse(self, document: Document) -> ParsedDocument:
+        """Run the parser with progress saved to the document. Raises DocumentGoneError when
+        the document is deleted meanwhile (the parser is stopped by the exception)."""
+        parsed: ParsedDocument | None = None
+        with measured(
+            self._t, kpis.INGEST_STAGE_RUNS, kpis.INGEST_STAGE_DURATION, stage="parse"
+        ) as m:
+            try:
+                parsed = self._parser.parse(
+                    self._blobs.path(blob_key(document.id)), self._progress_saver(document)
+                )
+            except DocumentGoneError:
+                m.outcome = "cancelled"
+        if parsed is None:
+            raise DocumentGoneError(str(document.id))
+        return parsed
+
+    def _progress_saver(self, document: Document) -> ProgressCallback:
+        current = document
+
+        def save_progress(pages_done: int, pages_total: int) -> None:
+            nonlocal current
+            total = max(1, pages_total)
+            current = current.report_progress(min(max(0, pages_done), total), total)
+            if not self._documents.update(current):
+                raise DocumentGoneError(str(document.id))
+
+        return save_progress
+
+    @staticmethod
+    def _clean(parsed: ParsedDocument) -> list[Element]:
+        """The fixed order: NUL characters, furniture, continued tables, footnotes, validity."""
+        elements = drop_page_furniture(strip_nul(list(parsed.elements)), parsed.page_count)
+        elements = merge_continued_tables(elements)
+        elements = attach_footnotes(elements)
+        elements, dropped = keep_valid(elements, parsed.page_count)
+        if dropped:
+            logger.warning("dropped %d parsed elements with an invalid page or box", dropped)
+        return elements
+
+    def _count_results(self, page_count: int, elements: list[Element]) -> None:
+        ocr_pages = {
+            p.page for e in elements if e.source is ContentSource.OCR for p in e.provenance
+        }
+        for ocr, pages in (
+            ("true", len(ocr_pages)),
+            ("false", max(0, page_count - len(ocr_pages))),
+        ):
+            if pages:
+                self._t.count(kpis.INGEST_PAGES, pages, ocr=ocr)
+        by_kind = Counter((e.kind.value, e.source.value) for e in elements)
+        for (kind, source), n in by_kind.items():
+            self._t.count(kpis.INGEST_ELEMENTS, n, kind=kind, source=source)
 
     def _save(self, document: Document) -> Document:
         self._documents.save(document)
@@ -104,7 +217,7 @@ class ProcessNextJob:
 
     def _record_failure(self, job: ClaimedJob, exc: Exception) -> None:
         detail = f"{type(exc).__name__}: {exc}"[:MAX_ERROR_CHARS]
-        retry = job.attempts < self._max_attempts
+        retry = job.attempts < self._max_attempts and not isinstance(exc, _FINAL_ERRORS)
         logger.exception(
             "ingestion of document %s failed (attempt %d of %d)",
             job.document_id,

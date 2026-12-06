@@ -16,15 +16,25 @@ from psycopg_pool import ConnectionPool
 from procurement_app.library.adapters.outbound.local.blob_store import LocalBlobStore
 from procurement_app.library.adapters.outbound.pdfium.inspector import PdfiumInspector
 from procurement_app.library.adapters.outbound.postgres.documents import PgDocumentRepository
+from procurement_app.library.adapters.outbound.postgres.elements import PgElementRepository
 from procurement_app.library.adapters.outbound.postgres.job_queue import PgJobQueue
 from procurement_app.library.application.documents import DeleteDocument, UploadDocument
 from procurement_app.library.application.ingestion import WORKER_STOPPED, ProcessNextJob
-from procurement_app.library.application.ports import DuplicateDocumentError
+from procurement_app.library.application.ports import DocumentGoneError, DuplicateDocumentError
 from procurement_app.library.application.published import blob_key
-from procurement_app.library.domain.models import Document, DocumentStatus
+from procurement_app.library.domain.models import (
+    Document,
+    DocumentMetadata,
+    DocumentStatus,
+    Element,
+    ElementKind,
+    ParsedDocument,
+    TableData,
+)
 from procurement_app.shared import kpis
+from procurement_app.shared.kernel import BBox, ContentSource, Provenance
 from procurement_app.shared.telemetry import bind_app_tid, new_app_tid
-from tests.fakes import FakePdfInspector, RecordingTelemetry
+from tests.fakes import FakeParser, FakePdfInspector, RecordingTelemetry
 from tests.pdfs import make_pdf
 
 pytestmark = pytest.mark.integration
@@ -47,6 +57,12 @@ def document(sha: str | None = None, **kwargs: Any) -> Document:
 def rows(pool: Pool, query: str, *params: Any) -> list[tuple[Any, ...]]:
     with pool.connection() as conn:
         return conn.execute(query, params).fetchall()
+
+
+def element(
+    text: str, page: int = 1, kind: ElementKind = ElementKind.TEXT, **kwargs: Any
+) -> Element:
+    return Element(kind, text, (Provenance(page, BBox(0.1, 0.2, 0.9, 0.3)),), **kwargs)
 
 
 # ------------------------------------------------------------------ documents
@@ -218,7 +234,15 @@ def test_crash_looping_job_ends_with_a_failed_document(pool: Pool) -> None:
     repo = PgDocumentRepository(pool)
     queue = PgJobQueue(pool, stale_after_s=60, max_attempts=1)
     telemetry = RecordingTelemetry()
-    worker = ProcessNextJob(repo, queue, telemetry, max_attempts=1)
+    worker = ProcessNextJob(
+        repo,
+        queue,
+        FakeParser(ParsedDocument(page_count=1, elements=())),
+        PgElementRepository(pool),
+        LocalBlobStore(Path("unused-blobs")),
+        telemetry,
+        max_attempts=1,
+    )
     doc = document()
     repo.save(doc)
     queue.enqueue(doc.id, TID)
@@ -270,6 +294,92 @@ def test_two_workers_never_claim_the_same_job(pool: Pool) -> None:
     assert rows(pool, "SELECT count(*) FROM jobs WHERE attempts <> 1") == [(0,)]
 
 
+# ------------------------------------------------------------------ metadata, progress, elements
+
+
+def test_metadata_and_progress_round_trip_and_update_never_recreates_a_row(pool: Pool) -> None:
+    repo = PgDocumentRepository(pool)
+    doc = document().start_parsing()
+    repo.save(doc)
+
+    assert repo.update(doc.report_progress(3, 16)) is True
+    loaded = repo.get(doc.id)
+    assert loaded is not None and loaded.progress is not None
+    assert (loaded.progress.pages_done, loaded.progress.pages_total) == (3, 16)
+
+    metadata = DocumentMetadata("onsemi", "ESD5581", "ESD5581/D", "Rev. 6", "August 2018")
+    ready = loaded.start_indexing(16, metadata).mark_ready()
+    repo.save(ready)
+    assert repo.get(doc.id) == ready and ready.progress is None
+    assert rows(pool, "SELECT stage_progress FROM documents") == [({},)]
+
+    repo.delete(doc.id)
+    assert repo.update(doc.report_progress(4, 16)) is False
+    assert repo.get(doc.id) is None
+
+
+def test_elements_round_trip_in_reading_order_with_tables_and_filters(pool: Pool) -> None:
+    docs, elements = PgDocumentRepository(pool), PgElementRepository(pool)
+    doc = document()
+    docs.save(doc)
+    table = TableData(
+        header_rows=(("Pin", "Name"),), rows=(("1", "IO1"), ("2", "GND")), row_notes=((), ("(1)",))
+    )
+    originals = [
+        element("Heading", kind=ElementKind.HEADING, section_path=("Heading",)),
+        element("| Pin | Name |", page=2, kind=ElementKind.TABLE, label="Table 1", table=table),
+        element("5 V", page=3, source=ContentSource.OCR),
+        Element(
+            ElementKind.TEXT,
+            "spans",
+            (Provenance(3, BBox(0.1, 0.8, 0.9, 0.99)), Provenance(4, BBox(0.1, 0.0, 0.9, 0.1))),
+        ),
+    ]
+
+    elements.replace(doc.id, originals)
+
+    stored = elements.list(doc.id)
+    assert [s.element for s in stored] == originals
+    assert len({s.id for s in stored}) == 4
+    assert [s.element.text for s in elements.list(doc.id, page=3)] == ["5 V", "spans"]
+    assert [s.element.text for s in elements.list(doc.id, page=4)] == ["spans"]
+    only_tables = elements.list(doc.id, kinds=frozenset({ElementKind.TABLE}))
+    assert [s.element.table for s in only_tables] == [table]
+    assert elements.list(doc.id, page=9) == []
+    assert elements.list(uuid4()) == []
+
+
+def test_replacing_elements_swaps_the_whole_set_and_rolls_back_on_failure(pool: Pool) -> None:
+    docs, elements = PgDocumentRepository(pool), PgElementRepository(pool)
+    doc = document()
+    docs.save(doc)
+    elements.replace(doc.id, [element("old 1"), element("old 2")])
+
+    elements.replace(doc.id, [element("new")])
+    assert [s.element.text for s in elements.list(doc.id)] == ["new"]
+
+    bad = Element(ElementKind.TEXT, "x\x00y", (Provenance(1, BBox(0, 0, 1, 1)),))  # NUL in text
+    with pytest.raises(psycopg.Error):
+        elements.replace(doc.id, [element("fine"), bad])
+    assert [s.element.text for s in elements.list(doc.id)] == ["new"]  # old set intact
+
+    elements.replace(doc.id, [])
+    assert elements.list(doc.id) == []
+
+
+def test_elements_for_a_deleted_document_raise_gone_and_delete_cascades(pool: Pool) -> None:
+    docs, elements = PgDocumentRepository(pool), PgElementRepository(pool)
+    doc = document()
+    docs.save(doc)
+    elements.replace(doc.id, [element("a")])
+    assert rows(pool, "SELECT count(*) FROM elements") == [(1,)]
+
+    docs.delete(doc.id)
+    assert rows(pool, "SELECT count(*) FROM elements") == [(0,)]
+    with pytest.raises(DocumentGoneError):
+        elements.replace(doc.id, [element("b")])
+
+
 # ------------------------------------------------------------------ app_tid and sql_comment
 
 
@@ -297,6 +407,7 @@ def test_every_adapter_statement_starts_with_the_app_tid_comment(
         open=True,
     ) as pool:
         repo, queue = PgDocumentRepository(pool), PgJobQueue(pool, 600, max_attempts=2)
+        elements = PgElementRepository(pool)
         tid = new_app_tid()
         with bind_app_tid(tid):
             doc = document(created_app_tid=tid)
@@ -309,10 +420,17 @@ def test_every_adapter_statement_starts_with_the_app_tid_comment(
             assert job is not None
             queue.fail(job.job_id, "x", retry=True)
             queue.complete(job.job_id)
+            repo.save(doc.start_parsing().report_progress(1, 2))
+            repo.update(doc.start_parsing().report_progress(2, 2))
+            elements.replace(doc.id, [element("a")])
+            elements.list(doc.id)
             repo.delete(doc.id)
 
-    adapter_statements = [q for q in RecordingCursor.seen if "documents" in q or "jobs" in q]
+    adapter_statements = [
+        q for q in RecordingCursor.seen if any(t in q for t in ("documents", "jobs", "elements"))
+    ]
     assert len(adapter_statements) >= 9
+    assert any("elements" in q for q in adapter_statements)
     assert all(q.startswith(f"/* app_tid='{tid}' */ ") for q in adapter_statements)
 
 
@@ -326,7 +444,11 @@ def build_flow(pool: Pool, tmp_path: Path) -> tuple[UploadDocument, ProcessNextJ
     upload = UploadDocument(
         repo, blobs, queue, PdfiumInspector(), telemetry, max_bytes=10_000_000, max_pages=100
     )
-    worker = ProcessNextJob(repo, queue, telemetry, max_attempts=2)
+    # A fake parser keeps Docling out of the database tests; the adapters are the real ones.
+    parser = FakeParser(ParsedDocument(page_count=3, elements=(element("Rev. 6"),)))
+    worker = ProcessNextJob(
+        repo, queue, parser, PgElementRepository(pool), blobs, telemetry, max_attempts=2
+    )
     return upload, worker, repo, telemetry
 
 

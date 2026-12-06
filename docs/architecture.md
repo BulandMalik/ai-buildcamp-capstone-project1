@@ -524,7 +524,7 @@ extracted piece records **how** it was obtained (`ContentSource`: `text_layer`, 
 | Vector diagrams (pinouts, ordering-code callouts, block diagrams) | Labels come from the text layer. The **vision model describes the figure** at ingestion: what it shows, every visible label, and any table it implies (e.g. pin number to function) | `text_layer` + `vision_model` |
 | Plots and charts | Caption and axis labels from the text layer. The vision model writes a description and reads key values (axis ranges, curve values at labelled points), stored as **approximate** | `vision_model` |
 | Pictures and photos (package photos, markings) | Vision model description | `vision_model` |
-| Text inside raster images, scanned pages | **OCR** on raster regions only (`OCR_MODE=auto`: embedded bitmaps over 5% of the page, or pages with no text layer) | `ocr` |
+| Text inside raster images, scanned pages | **OCR** on raster regions only (`OCR_MODE=auto` maps to Docling `OcrMode.PDF_AWARE_LAYOUT_REGIONS`: regions that overlap a bitmap or hold no text-layer text; expected to cover pages with no text layer, to be verified on a host run) | `ocr` |
 
 **OCR engines** (`PROCUREMENT_OCR_ENGINE`), all behind the parser adapter:
 
@@ -857,7 +857,7 @@ label the KPI does not declare, so names cannot drift and dashboards stay valid.
 |------|-----------------------------|--------|------------------------|
 | API | `http.requests`, `http.duration` | route template, method, status class | error rate, slow endpoints |
 | Upload | `documents.uploads` | outcome: accepted, duplicate, rejected | how many uploads fail validation |
-| Ingestion | `ingestion.stage.runs`, `ingestion.stage.duration`, `ingestion.pages`, `ingestion.figures`, `jobs` | stage, outcome, ocr, kind | which stage fails or is slow; OCR share; figure enrichment failures; retries |
+| Ingestion | `ingestion.stage.runs`, `ingestion.stage.duration`, `ingestion.pages`, `ingestion.elements`, `ingestion.figures`, `jobs` | stage, outcome, ocr, kind, source | which stage fails or is slow; OCR share; figure enrichment failures; retries |
 | Models | `model.calls`, `model.duration`, `model.tokens` | provider, role (chat, vision, embedding, scope), outcome, direction | calls and failures per provider, 429s, latency, token use |
 | Retrieval | `retrieval.searches`, `retrieval.duration`, `vector_index.ops` | outcome (hit, empty), store, op | empty-result rate, pgvector vs Milvus |
 | Assistant | `assistant.questions`, `assistant.duration`, `assistant.scope`, `assistant.tool_calls`, `assistant.citation_gate`, `diagram.questions` | engine, outcome (cited, general, library, not_found, refused, failure), topic, tool, gate result | refusal rate, not-found rate, how often the gate replaces an answer, tools per question |

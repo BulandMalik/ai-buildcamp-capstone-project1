@@ -16,11 +16,19 @@ from procurement_app.library.application.documents import (
     GetDocument,
     GetDocumentFile,
     ListDocuments,
+    ListElements,
     UploadDocument,
 )
 from procurement_app.library.application.published import blob_key
+from procurement_app.library.domain.models import DocumentMetadata, Element, ElementKind
 from procurement_app.shared import kpis
-from tests.fakes import FakeDocumentRepository, FakeJobQueue, RecordingTelemetry
+from procurement_app.shared.kernel import BBox, ContentSource, Provenance
+from tests.fakes import (
+    FakeDocumentRepository,
+    FakeElementRepository,
+    FakeJobQueue,
+    RecordingTelemetry,
+)
 from tests.pdfs import make_encrypted_pdf, make_pdf
 
 MAX_BYTES = 4000
@@ -38,6 +46,7 @@ class Api:
     blobs: LocalBlobStore
     root: Path
     telemetry: RecordingTelemetry
+    elements: FakeElementRepository
 
     def post(self, data: bytes, name: str = "ds.pdf", **kwargs: object) -> object:
         return self.client.post("/api/documents", files={"file": (name, data)}, **kwargs)  # type: ignore[arg-type]
@@ -49,6 +58,7 @@ class Api:
 @pytest.fixture
 def api(tmp_path: Path) -> Api:
     repo, queue = FakeDocumentRepository(), FakeJobQueue()
+    elements = FakeElementRepository(repo)
     blobs = LocalBlobStore(tmp_path / "blobs")
     telemetry = RecordingTelemetry()
     router = library_router(
@@ -65,6 +75,7 @@ def api(tmp_path: Path) -> Api:
         get_document=GetDocument(repo),
         get_file=GetDocumentFile(repo, blobs),
         delete_document=DeleteDocument(repo, blobs),
+        list_elements=ListElements(repo, elements),
         max_upload_bytes=MAX_BYTES,
     )
     app = create_http_app(
@@ -74,7 +85,7 @@ def api(tmp_path: Path) -> Api:
         telemetry=telemetry,
     )
     client = TestClient(app, base_url="http://localhost")
-    return Api(client, repo, queue, blobs, tmp_path / "blobs", telemetry)
+    return Api(client, repo, queue, blobs, tmp_path / "blobs", telemetry, elements)
 
 
 def test_upload_returns_202_and_the_document_can_be_read_back(api: Api) -> None:
@@ -330,3 +341,102 @@ def test_file_missing_on_disk_is_404(api: Api) -> None:
         path.unlink()
     resp = api.client.get(f"/api/documents/{doc_id}/file")
     assert resp.status_code == 404 and "missing" in resp.json()["detail"]
+
+
+# ------------------------------------------------------------------ parsed elements and metadata
+
+
+def _store_elements(api: Api, doc_id: str) -> None:
+    box = Provenance(1, BBox(0.1, 0.2, 0.9, 0.3))
+    api.elements.replace(
+        UUID(doc_id),
+        [
+            Element(ElementKind.HEADING, "ESD5581", (box,), section_path=("ESD5581",)),
+            Element(
+                ElementKind.TABLE,
+                "| A |",
+                (Provenance(2, BBox(0, 0, 1, 0.5)), Provenance(3, BBox(0, 0, 1, 0.5))),
+                label="Table 1",
+                source=ContentSource.OCR,
+            ),
+            Element(ElementKind.TEXT, "body", (box,)),
+        ],
+    )
+
+
+def test_elements_are_listed_in_reading_order_with_boxes(api: Api) -> None:
+    doc_id = api.client.post("/api/documents", files={"file": ("a.pdf", PDF)}).json()["id"]
+    _store_elements(api, doc_id)
+
+    body = api.client.get(f"/api/documents/{doc_id}/elements").json()
+
+    assert [e["text"] for e in body] == ["ESD5581", "| A |", "body"]
+    assert body[0]["section_path"] == ["ESD5581"] and body[0]["provenance"][0]["page"] == 1
+    assert body[0]["provenance"][0]["bbox"] == [0.1, 0.2, 0.9, 0.3]
+    assert (body[1]["label"], body[1]["source"]) == ("Table 1", "ocr")
+    assert len({e["id"] for e in body}) == 3
+
+
+def test_elements_can_be_filtered_by_page_and_kind(api: Api) -> None:
+    doc_id = api.client.post("/api/documents", files={"file": ("a.pdf", PDF)}).json()["id"]
+    _store_elements(api, doc_id)
+    url = f"/api/documents/{doc_id}/elements"
+
+    assert [e["text"] for e in api.client.get(url, params={"page": 3}).json()] == ["| A |"]
+    assert [e["text"] for e in api.client.get(url, params={"page": 1}).json()] == [
+        "ESD5581",
+        "body",
+    ]
+    by_kind = api.client.get(url, params={"kind": "table,heading"}).json()
+    assert [e["kind"] for e in by_kind] == ["heading", "table"]
+    only = api.client.get(url, params={"page": 1, "kind": "text"}).json()
+    assert [e["text"] for e in only] == ["body"]
+    assert api.client.get(url, params={"page": 9}).json() == []
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"kind": "banner"},
+        {"kind": ""},
+        {"kind": "text,"},
+        {"page": 0},
+        {"page": "x"},
+        {"kind": "x" * 300},
+    ],
+)
+def test_bad_element_filters_are_422(api: Api, params: dict[str, str | int]) -> None:
+    doc_id = api.client.post("/api/documents", files={"file": ("a.pdf", PDF)}).json()["id"]
+    assert api.client.get(f"/api/documents/{doc_id}/elements", params=params).status_code == 422
+
+
+def test_elements_of_an_unknown_document_are_404(api: Api) -> None:
+    assert api.client.get(f"/api/documents/{uuid4()}/elements").status_code == 404
+    assert api.client.get("/api/documents/not-a-uuid/elements").status_code == 422
+
+
+def test_metadata_and_progress_are_part_of_the_document(api: Api) -> None:
+    doc_id = api.client.post("/api/documents", files={"file": ("a.pdf", PDF)}).json()["id"]
+    fresh = api.client.get(f"/api/documents/{doc_id}").json()
+    assert fresh["progress"] is None
+    assert fresh["metadata"] == {
+        "manufacturer": None,
+        "part_family": None,
+        "document_number": None,
+        "revision": None,
+        "published": None,
+    }
+
+    doc = api.repo.docs[UUID(doc_id)]
+    parsing = doc.start_parsing().report_progress(3, 16)
+    api.repo.save(parsing)
+    assert api.client.get(f"/api/documents/{doc_id}").json()["progress"] == {
+        "pages_done": 3,
+        "pages_total": 16,
+    }
+
+    metadata = DocumentMetadata("onsemi", "ESD5581", "ESD5581/D", "Rev. 6", "August 2018")
+    api.repo.save(parsing.start_indexing(2, metadata).mark_ready())
+    ready = api.client.get(f"/api/documents/{doc_id}").json()
+    assert ready["progress"] is None and ready["metadata"]["revision"] == "Rev. 6"
+    assert api.client.get("/api/documents").json()[0]["metadata"]["part_family"] == "ESD5581"

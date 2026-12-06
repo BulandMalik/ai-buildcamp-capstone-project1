@@ -97,9 +97,11 @@ Acceptance criteria:
   figures detected; no element text contains the legal footer or "Rev 1.0".
 - Every element has a page in `1..page_count` and a bbox inside `[0,1]` with
   `x0<x1`, `y0<y1`.
-- In `auto` mode OCR runs only on raster regions above `bitmap_area_threshold`
-  (assert via a parser-options test); text, tables and vector figures are never OCR'd,
-  and OCR'd elements have `source=ocr`.
+- In `auto` mode OCR runs only on layout regions that overlap a bitmap or hold no
+  text-layer text (Docling `OcrMode.PDF_AWARE_LAYOUT_REGIONS`; assert via a parser-options
+  test); `force` maps to `OcrMode.FULL_PAGE`, `off` or engine `off` disables OCR. Text,
+  tables and vector figures are not OCR'd, and OCR'd elements have `source=ocr`.
+  (Decision: Docling 2.155 has no bitmap-area threshold; see the Phase 2 run notes.)
 - A digital page with an embedded raster drawing gets text for the drawing's labels.
 - A fully scanned page in `auto` mode gets text for that page.
 - ESD5581 Rev 10 page 2: the parsed table says `0.1 µA`, `8/20 µs`, `0.22 Ω`, `RθJA`

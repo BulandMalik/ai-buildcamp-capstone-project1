@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -15,10 +16,22 @@ from procurement_app.library.application.ingestion import (
     ProcessNextJob,
 )
 from procurement_app.library.application.ports import ClaimedJob
-from procurement_app.library.domain.models import Document, DocumentStatus, IllegalTransitionError
+from procurement_app.library.domain.models import (
+    Document,
+    DocumentStatus,
+    IllegalTransitionError,
+    ParsedDocument,
+)
 from procurement_app.shared import kpis
 from procurement_app.shared.telemetry import current_app_tid
-from tests.fakes import FakeDocumentRepository, FakeJobQueue, RecordingTelemetry
+from tests.fakes import (
+    FakeBlobStore,
+    FakeDocumentRepository,
+    FakeElementRepository,
+    FakeJobQueue,
+    FakeParser,
+    RecordingTelemetry,
+)
 
 TID = "d" * 32
 
@@ -40,11 +53,32 @@ class Env:
         self.repo = repo or FakeDocumentRepository()
         self.queue = FakeJobQueue(max_attempts=max_attempts)
         self.telemetry = RecordingTelemetry()
-        self.worker = ProcessNextJob(
-            self.repo, self.queue, self.telemetry, max_attempts=max_attempts
+        self.parser = FakeParser(ParsedDocument(page_count=5, elements=()))
+        self.elements = FakeElementRepository(self.repo)
+        self.blobs = FakeBlobStore(Path("blobs"))
+        self.worker = self._worker(max_attempts)
+
+    def _worker(self, max_attempts: int) -> ProcessNextJob:
+        return ProcessNextJob(
+            self.repo,
+            self.queue,
+            self.parser,
+            self.elements,
+            self.blobs,
+            self.telemetry,
+            max_attempts=max_attempts,
         )
 
-    def add(self, *, page_count: int | None = 5, status: DocumentStatus | None = None) -> Document:
+    def add(
+        self,
+        *,
+        page_count: int | None = 5,
+        status: DocumentStatus | None = None,
+        broken: bool = False,
+    ) -> Document:
+        """Register a document and queue its job. `broken` makes the parser raise."""
+        if broken:
+            self.parser.error = ValueError("no page count")
         doc = Document.register(
             uuid4(),
             "a.pdf",
@@ -131,7 +165,7 @@ def test_failure_log_lines_also_carry_the_upload_tid() -> None:
     logger.setLevel(logging.INFO)
     try:
         env = Env(max_attempts=1)
-        env.add(page_count=None)  # ingestion raises
+        env.add(broken=True)  # the parser raises
         env.worker.run_once()
     finally:
         logger.removeHandler(handler)
@@ -144,7 +178,7 @@ def test_job_kpi_labels_carry_no_ids_or_tids() -> None:
     env = Env(max_attempts=2)
     ok = env.add()
     env.worker.run_once()  # success
-    bad = env.add(page_count=None)
+    bad = env.add(broken=True)
     env.worker.run_once()  # retried
     env.worker.run_once()  # failure
 
@@ -170,7 +204,7 @@ def test_job_without_a_tid_gets_a_fresh_one() -> None:
 
     env = Env(Repo())
     env.queue = NoTidQueue()
-    env.worker = ProcessNextJob(env.repo, env.queue, env.telemetry, max_attempts=2)
+    env.worker = env._worker(2)
     env.add()
     env.worker.run_once()
     in_job = seen[1:]  # the first save is the test's own setup
@@ -179,7 +213,7 @@ def test_job_without_a_tid_gets_a_fresh_one() -> None:
 
 def test_failure_is_retried_once_then_final() -> None:
     env = Env(max_attempts=2)
-    doc = env.add(page_count=None)  # ingestion raises: no page count
+    doc = env.add(broken=True)  # the parser raises: no page count
 
     assert env.worker.run_once() is True  # attempt 1 -> retried
     after_first = env.repo.get(doc.id)
@@ -225,7 +259,7 @@ def test_transient_error_then_success() -> None:
 
 def test_max_attempts_of_one_fails_immediately() -> None:
     env = Env(max_attempts=1)
-    doc = env.add(page_count=None)
+    doc = env.add(broken=True)
     env.worker.run_once()
     failed = env.repo.get(doc.id)
     assert failed is not None and failed.status is DocumentStatus.FAILED

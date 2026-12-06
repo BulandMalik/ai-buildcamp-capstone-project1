@@ -26,15 +26,21 @@ CMD ["uvicorn", "procurement_app.bootstrap.main:create_app", "--factory", "--hos
 
 # ---------- Worker ----------
 FROM base AS worker
-# Shared libs needed by Docling's image/OCR stack.
+# Shared libs for Docling's image stack, plus the Tesseract CLI with English data (the
+# optional `tesseract` OCR engine; only English is installed, add tesseract-ocr-<lang> for more).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 \
+    && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 tesseract-ocr tesseract-ocr-eng \
     && apt-get clean
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --extra worker --no-install-project
 COPY backend/src ./src
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --extra worker
-# Download Docling layout/table models at build time so runtime needs no internet.
-RUN docling-tools models download -o /opt/docling-models
+# Download the models the parser uses at build time, so the running worker needs no internet
+# (the worker never downloads anything: HF_HUB_OFFLINE=1). Named explicitly instead of the
+# default set, so the image does not grow when Docling changes its defaults:
+#   layout, tableformer   page layout and table structure
+#   rapidocr              OCR for scanned pages and raster labels
+#   code_formula          formula recognition (used only when formula enrichment is on)
+RUN docling-tools models download layout tableformer rapidocr code_formula -o /opt/docling-models
 ENV DOCLING_ARTIFACTS_PATH=/opt/docling-models HF_HUB_OFFLINE=1
 USER app
 CMD ["python", "-m", "procurement_app.bootstrap.worker"]

@@ -86,3 +86,82 @@ def make_encrypted_pdf(user_password: str = "") -> bytes:
     )
     body += b"startxref\n%d\n%%%%EOF\n" % xref_at
     return bytes(body)
+
+
+# ---------------------------------------------------------------- PDFs for the parser tests
+
+
+def _assemble(objects: list[bytes]) -> bytes:
+    """A PDF from numbered objects (1 is the catalog); writes the xref table."""
+    body = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, content in enumerate(objects, start=1):
+        offsets.append(len(body))
+        body += b"%d 0 obj\n%s\nendobj\n" % (number, content)
+    xref_at = len(body)
+    body += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    for offset in offsets:
+        body += b"%010d 00000 n \n" % offset
+    body += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (
+        len(objects) + 1,
+        xref_at,
+    )
+    return bytes(body)
+
+
+def _text_bitmap(text: str, width: int, height: int, font_size: int) -> bytes:
+    """Dark text on a white grayscale bitmap, as raw bytes (one byte per pixel)."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    image = Image.new("L", (width, height), 255)
+    ImageDraw.Draw(image).text(
+        (20, height // 4), text, fill=0, font=ImageFont.load_default(size=font_size)
+    )
+    return image.tobytes()
+
+
+def _image_object(pixels: bytes, width: int, height: int) -> bytes:
+    import zlib
+
+    packed = zlib.compress(pixels)
+    return (
+        b"<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray "
+        b"/BitsPerComponent 8 /Filter /FlateDecode /Length %d >>\nstream\n%s\nendstream"
+        % (width, height, len(packed), packed)
+    )
+
+
+def _page_with(content: bytes, with_image: bool, size: tuple[int, int] = (612, 792)) -> list[bytes]:
+    """Objects for a one-page PDF: Helvetica as /F1, optionally one image as /Im1 (object 6)."""
+    xobject = b"/XObject << /Im1 6 0 R >> " if with_image else b""
+    return [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Contents 4 0 R "
+        b"/Resources << /Font << /F1 5 0 R >> %s>> >>" % (size[0], size[1], xobject),
+        b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+
+
+def make_raster_label_pdf(body_text: str, label_text: str) -> bytes:
+    """A born-digital page (real text layer) with a picture of `label_text` on it.
+
+    The label exists only as pixels, like a pinout drawing with printed pin names: only OCR
+    can read it.
+    """
+    width, height = 600, 160
+    content = (
+        b"BT /F1 14 Tf 72 700 Td (%s) Tj ET\n" % body_text.encode("latin-1")
+        + b"q 360 0 0 96 120 420 cm /Im1 Do Q"
+    )
+    pixels = _text_bitmap(label_text, width, height, 56)
+    return _assemble([*_page_with(content, True), _image_object(pixels, width, height)])
+
+
+def make_scanned_pdf(text: str) -> bytes:
+    """A one-page PDF with no text layer: the page is one picture of `text`."""
+    width, height = 1224, 400
+    content = b"q 612 0 0 200 0 400 cm /Im1 Do Q"
+    pixels = _text_bitmap(text, width, height, 90)
+    return _assemble([*_page_with(content, True), _image_object(pixels, width, height)])

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import quote
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,6 +14,14 @@ from fastapi.testclient import TestClient
 from procurement_app.bootstrap.container import Container, build_container
 from procurement_app.bootstrap.main import create_app
 from procurement_app.bootstrap.settings import Settings
+from procurement_app.library.adapters.outbound.local.blob_store import LocalBlobStore
+from procurement_app.library.adapters.outbound.postgres.documents import PgDocumentRepository
+from procurement_app.library.adapters.outbound.postgres.elements import PgElementRepository
+from procurement_app.library.adapters.outbound.postgres.job_queue import PgJobQueue
+from procurement_app.library.application.ingestion import ProcessNextJob
+from procurement_app.library.domain.models import Element, ElementKind, ParsedDocument
+from procurement_app.shared.kernel import BBox, Provenance
+from tests.fakes import FakeParser
 from tests.integration.conftest import MIGRATIONS
 from tests.pdfs import make_encrypted_pdf, make_pdf
 
@@ -23,7 +33,7 @@ def container(database_url: str, make_schema: Callable[[], str], tmp_path: Path)
     schema = make_schema()
     separator = "&" if "?" in database_url else "?"
     scoped_url = f"{database_url}{separator}options={quote(f'-c search_path={schema}')}"
-    return build_container(
+    built = build_container(
         Settings(
             database_url=scoped_url,
             blob_dir=tmp_path / "blobs",
@@ -31,6 +41,29 @@ def container(database_url: str, make_schema: Callable[[], str], tmp_path: Path)
             max_pages=10,
         )
     )
+    # Real Postgres and blob adapters, but a fake parser: Docling has its own tests.
+    pool = built.library.pool
+    parser = FakeParser(
+        ParsedDocument(
+            page_count=4,
+            elements=(
+                Element(ElementKind.HEADING, "ESD5581", (Provenance(1, BBox(0.1, 0.1, 0.9, 0.2)),)),
+                Element(ElementKind.TEXT, "Rev. 6", (Provenance(4, BBox(0.1, 0.95, 0.3, 0.99)),)),
+            ),
+        )
+    )
+    worker = ProcessNextJob(
+        PgDocumentRepository(pool),
+        PgJobQueue(
+            pool, built.settings.stale_after_s, max_attempts=built.settings.job_max_attempts
+        ),
+        parser,
+        PgElementRepository(pool),
+        LocalBlobStore(built.settings.blob_dir),
+        built.telemetry,
+        max_attempts=built.settings.job_max_attempts,
+    )
+    return replace(built, library=replace(built.library, process_next_job=worker))
 
 
 @pytest.fixture
@@ -57,8 +90,15 @@ def test_upload_worker_list_file_delete(client: TestClient, container: Container
 
     body = client.get(f"/api/documents/{doc_id}").json()
     assert body["status"] == "ready" and body["page_count"] == 4 and body["error"] is None
+    assert body["metadata"]["part_family"] == "ESD5581" and body["metadata"]["revision"] == "Rev. 6"
+    assert body["progress"] is None
     assert [d["id"] for d in client.get("/api/documents").json()] == [doc_id]
     assert client.get(f"/api/documents/{doc_id}/file").content == pdf
+
+    listed = client.get(f"/api/documents/{doc_id}/elements").json()
+    assert [e["kind"] for e in listed] == ["heading", "text"]
+    assert client.get(f"/api/documents/{doc_id}/elements", params={"page": 9}).json() == []
+    assert client.get(f"/api/documents/{uuid4()}/elements").status_code == 404
 
     with container.library.pool.connection() as conn:
         assert conn.execute("SELECT app_tid, status FROM jobs").fetchall() == [(tid, "done")]
@@ -107,4 +147,4 @@ def test_a_second_startup_applies_no_migrations_and_keeps_data(
 
     with container.library.pool.connection() as conn:
         rows = conn.execute("SELECT filename FROM schema_migrations").fetchall()
-    assert rows == [("0001_documents_jobs.sql",)]
+    assert rows == [("0001_documents_jobs.sql",), ("0002_parsing.sql",)]
