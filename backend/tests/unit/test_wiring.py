@@ -17,7 +17,11 @@ from pydantic import ValidationError
 
 from procurement_app.bootstrap import main as main_module
 from procurement_app.bootstrap import worker as worker_module
-from procurement_app.bootstrap.container import build_container
+from procurement_app.bootstrap.container import (
+    Container,
+    UnsupportedVectorStoreError,
+    build_container,
+)
 from procurement_app.bootstrap.main import create_app
 from procurement_app.bootstrap.settings import Settings
 from procurement_app.library.adapters.outbound.docling.options import UnsupportedOcrEngineError
@@ -35,6 +39,25 @@ class FakePool:
 
     def close(self) -> None:
         self.events.append("pool.close")
+
+
+@dataclass
+class FakeEmbeddingCheck:
+    events: list[str]
+
+    def execute(self) -> set[str]:
+        self.events.append("check_embedding_model")
+        return set()
+
+
+def with_fakes(container: Container, events: list[str]) -> Container:
+    """The container with a fake pool and embedding check, so no database is needed."""
+    library = replace(
+        container.library,
+        pool=FakePool(events),  # type: ignore[arg-type]
+        check_embedding_model=FakeEmbeddingCheck(events),  # type: ignore[arg-type]
+    )
+    return replace(container, library=library)
 
 
 def recording_migrate(events: list[str]) -> Callable[[str, Path], list[str]]:
@@ -64,6 +87,24 @@ def test_an_ocr_engine_without_parser_support_stops_startup_with_a_clear_error(
     )
     with pytest.raises(UnsupportedOcrEngineError, match="not available yet"):
         build_container(settings)
+
+
+@pytest.mark.parametrize("store", ["milvus", "faiss", "qdrant"])
+def test_a_vector_store_without_an_adapter_stops_startup_with_a_clear_error(store: str) -> None:
+    with pytest.raises(UnsupportedVectorStoreError, match=f"'{store}' is not available yet"):
+        build_container(Settings(_env_file=None, vector_store=store))
+
+
+def test_pgvector_needs_the_dimension_of_its_tables() -> None:
+    with pytest.raises(UnsupportedVectorStoreError, match="1024-dimensional"):
+        build_container(Settings(_env_file=None, embedding_dim=768))
+
+
+def test_the_container_wires_search_and_the_embedding_check() -> None:
+    library = build_container(Settings(_env_file=None)).library
+    assert library.search_passages.candidates == 30
+    assert library.check_embedding_model.vectors is library.search_passages.vectors
+    assert library.check_embedding_model.embedder is library.search_passages.embedder
 
 
 def test_the_parser_runs_as_a_child_process_and_the_api_never_imports_docling() -> None:
@@ -106,19 +147,17 @@ def test_lifespan_migrates_then_opens_the_pool_and_closes_it(
 ) -> None:
     events: list[str] = []
     monkeypatch.setattr(main_module, "migrate_database", recording_migrate(events))
-    container = build_container(Settings(_env_file=None))
-    container = replace(container, library=replace(container.library, pool=FakePool(events)))  # type: ignore[arg-type]
+    container = with_fakes(build_container(Settings(_env_file=None)), events)
 
     with TestClient(create_app(container), base_url="http://localhost") as client:
-        assert events == ["migrate", "pool.open"]
+        assert events == ["migrate", "pool.open", "check_embedding_model"]
         assert client.get("/api/health").status_code == 200
-    assert events == ["migrate", "pool.open", "pool.close"]
+    assert events == ["migrate", "pool.open", "check_embedding_model", "pool.close"]
 
 
 def test_worker_main_migrates_runs_and_stops_on_sigterm(monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[str] = []
-    container = build_container(Settings(_env_file=None))
-    container = replace(container, library=replace(container.library, pool=FakePool(events)))  # type: ignore[arg-type]
+    container = with_fakes(build_container(Settings(_env_file=None)), events)
     seen: dict[str, Any] = {}
 
     def fake_run_worker(process: object, stop: threading.Event, poll_s: float) -> None:
@@ -137,7 +176,7 @@ def test_worker_main_migrates_runs_and_stops_on_sigterm(monkeypatch: pytest.Monk
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 
-    assert events == ["migrate", "pool.open", "run", "pool.close"]
+    assert events == ["migrate", "pool.open", "check_embedding_model", "run", "pool.close"]
     assert seen["process"] is container.library.process_next_job
     assert seen["poll_s"] == container.settings.worker_poll_interval_s
     assert seen["before"] is False and seen["after"] is True
@@ -187,3 +226,16 @@ def test_invalid_worker_settings_are_rejected(
         monkeypatch.setenv(f"PROCUREMENT_{key}", value)
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
+
+
+def test_the_assistant_engine_is_chosen_by_settings_and_the_chat_route_is_mounted() -> None:
+    from procurement_app.qa.adapters.outbound.langgraph_assistant import LangGraphAssistant
+    from procurement_app.qa.application.workflow import WorkflowAssistant
+
+    agent = build_container(Settings(_env_file=None)).qa.assistant
+    assert isinstance(agent, LangGraphAssistant)
+    workflow = build_container(Settings(_env_file=None, qa_engine="workflow")).qa.assistant
+    assert isinstance(workflow, WorkflowAssistant)
+
+    app = create_app(build_container(Settings(_env_file=None)))
+    assert "/api/chat" in app.openapi()["paths"]

@@ -16,6 +16,7 @@ from procurement_app.bootstrap.http import create_http_app
 from procurement_app.bootstrap.migrations import migrate_database
 from procurement_app.bootstrap.telemetry import configure_logging
 from procurement_app.library.adapters.inbound.http import library_router
+from procurement_app.qa.adapters.inbound.chat import chat_router
 
 
 def create_app(container: Container | None = None) -> FastAPI:
@@ -29,6 +30,7 @@ def create_app(container: Container | None = None) -> FastAPI:
         migrate_database(str(c.settings.database_url), c.settings.migrations_dir)
         c.library.pool.open(wait=True, timeout=30)
         try:
+            c.library.check_embedding_model.execute()  # logs an ERROR on a model mismatch
             yield
         finally:
             c.library.pool.close()
@@ -43,11 +45,12 @@ def create_app(container: Container | None = None) -> FastAPI:
         list_elements=lib.list_elements,
         max_upload_bytes=c.settings.max_upload_bytes,
     )
-    # Phase 4+: add qa_router(c.qa); phase 6: the diagram router.
+    chat = chat_router(c.qa.assistant)
+    # Phase 6: add the diagram router.
     return create_http_app(
         cors_origins=c.settings.cors_origins,
         allowed_hosts=c.settings.allowed_hosts,
-        routers=(library,),
+        routers=(library, chat),
         telemetry=c.telemetry,
         lifespan=lifespan,
     )

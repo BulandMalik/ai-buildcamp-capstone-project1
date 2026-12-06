@@ -15,9 +15,12 @@ from psycopg_pool import ConnectionPool
 
 from procurement_app.library.adapters.outbound.local.blob_store import LocalBlobStore
 from procurement_app.library.adapters.outbound.pdfium.inspector import PdfiumInspector
+from procurement_app.library.adapters.outbound.pgvector.vector_index import PgVectorIndex
+from procurement_app.library.adapters.outbound.postgres.chunks import PgChunkRepository
 from procurement_app.library.adapters.outbound.postgres.documents import PgDocumentRepository
 from procurement_app.library.adapters.outbound.postgres.elements import PgElementRepository
 from procurement_app.library.adapters.outbound.postgres.job_queue import PgJobQueue
+from procurement_app.library.adapters.outbound.postgres.keywords import PgKeywordIndex
 from procurement_app.library.application.documents import DeleteDocument, UploadDocument
 from procurement_app.library.application.ingestion import WORKER_STOPPED, ProcessNextJob
 from procurement_app.library.application.ports import DocumentGoneError, DuplicateDocumentError
@@ -34,7 +37,7 @@ from procurement_app.library.domain.models import (
 from procurement_app.shared import kpis
 from procurement_app.shared.kernel import BBox, ContentSource, Provenance
 from procurement_app.shared.telemetry import bind_app_tid, new_app_tid
-from tests.fakes import FakeParser, FakePdfInspector, RecordingTelemetry
+from tests.fakes import FakeEmbedder, FakeParser, FakePdfInspector, RecordingTelemetry
 from tests.pdfs import make_pdf
 
 pytestmark = pytest.mark.integration
@@ -240,6 +243,10 @@ def test_crash_looping_job_ends_with_a_failed_document(pool: Pool) -> None:
         FakeParser(ParsedDocument(page_count=1, elements=())),
         PgElementRepository(pool),
         LocalBlobStore(Path("unused-blobs")),
+        PgChunkRepository(pool),
+        PgVectorIndex(pool),
+        PgKeywordIndex(pool),
+        FakeEmbedder(dim=1024),
         telemetry,
         max_attempts=1,
     )
@@ -399,7 +406,7 @@ def test_every_adapter_statement_starts_with_the_app_tid_comment(
         database_url,
         kwargs={
             "autocommit": True,
-            "options": f"-c search_path={migrated_schema}",
+            "options": f"-c search_path={migrated_schema},public",
             "cursor_factory": RecordingCursor,
         },
         min_size=1,
@@ -447,7 +454,17 @@ def build_flow(pool: Pool, tmp_path: Path) -> tuple[UploadDocument, ProcessNextJ
     # A fake parser keeps Docling out of the database tests; the adapters are the real ones.
     parser = FakeParser(ParsedDocument(page_count=3, elements=(element("Rev. 6"),)))
     worker = ProcessNextJob(
-        repo, queue, parser, PgElementRepository(pool), blobs, telemetry, max_attempts=2
+        repo,
+        queue,
+        parser,
+        PgElementRepository(pool),
+        blobs,
+        PgChunkRepository(pool),
+        PgVectorIndex(pool, telemetry),
+        PgKeywordIndex(pool),
+        FakeEmbedder(dim=1024),
+        telemetry,
+        max_attempts=2,
     )
     return upload, worker, repo, telemetry
 

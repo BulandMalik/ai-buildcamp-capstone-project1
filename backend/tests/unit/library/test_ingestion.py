@@ -26,10 +26,14 @@ from procurement_app.shared import kpis
 from procurement_app.shared.telemetry import current_app_tid
 from tests.fakes import (
     FakeBlobStore,
+    FakeChunkRepository,
     FakeDocumentRepository,
     FakeElementRepository,
+    FakeEmbedder,
     FakeJobQueue,
+    FakeKeywordIndex,
     FakeParser,
+    FakeVectorIndex,
     RecordingTelemetry,
 )
 
@@ -56,6 +60,10 @@ class Env:
         self.parser = FakeParser(ParsedDocument(page_count=5, elements=()))
         self.elements = FakeElementRepository(self.repo)
         self.blobs = FakeBlobStore(Path("blobs"))
+        self.chunks = FakeChunkRepository(self.repo)
+        self.vectors = FakeVectorIndex(self.repo)
+        self.keywords = FakeKeywordIndex()
+        self.embedder = FakeEmbedder()
         self.worker = self._worker(max_attempts)
 
     def _worker(self, max_attempts: int) -> ProcessNextJob:
@@ -65,6 +73,10 @@ class Env:
             self.parser,
             self.elements,
             self.blobs,
+            self.chunks,
+            self.vectors,
+            self.keywords,
+            self.embedder,
             self.telemetry,
             max_attempts=max_attempts,
         )

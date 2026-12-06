@@ -60,5 +60,5 @@ test-integration: ## Tests that need Postgres and a model provider (stack must b
 test-parser:  ## Real Docling on the fixtures (slow; needs `uv sync --extra worker` and the model files)
 	cd backend && uv run --extra worker pytest -m docling tests/docling
 
-eval:         ## Golden sets against the running stack; also a Langfuse experiment if enabled (phase 4)
-	@echo "Not implemented yet: added in build-plan phase 4." && exit 1
+eval:         ## Golden sets against the API (ARGS="--api http://localhost:8080/api --set esd5581"); Langfuse experiment if enabled
+	scripts/with-dev-env.sh uv run python -m procurement_app.evaluation.runner $(ARGS)

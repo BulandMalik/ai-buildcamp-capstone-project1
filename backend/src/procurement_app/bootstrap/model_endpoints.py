@@ -12,9 +12,21 @@ from __future__ import annotations
 # field() lets one field opt out of the default behavior (used for the API key below).
 from dataclasses import dataclass, field
 
+# The OpenAI SDK client: one class talks to Azure OpenAI (v1 API), OpenAI and Ollama.
+import openai
+
 # ModelProvider is the enum of supported providers (Azure OpenAI, OpenAI, Ollama).
 # Settings holds the validated configuration for each of them.
 from procurement_app.bootstrap.settings import ModelProvider, Settings
+
+# The embedder adapter; bootstrap is allowed to know concrete adapters.
+from procurement_app.library.adapters.outbound.openai_compat.embedder import (
+    OpenAICompatEmbedder,
+)
+from procurement_app.shared.telemetry import Telemetry
+
+# The SDK retries 429 and transient errors this many times with exponential backoff.
+MODEL_MAX_RETRIES = 3
 
 
 # Where to send model requests and how to authenticate: the provider, its base URL and the
@@ -57,4 +69,33 @@ def resolve_endpoint(provider: ModelProvider, settings: Settings) -> ModelEndpoi
     assert settings.openai_api_key is not None  # noqa: S101
     return ModelEndpoint(
         provider, settings.openai_base_url.rstrip("/"), settings.openai_api_key.get_secret_value()
+    )
+
+
+def build_client(endpoint: ModelEndpoint, settings: Settings) -> openai.OpenAI:
+    """An OpenAI SDK client for `endpoint`, with the configured timeout and retries."""
+    return openai.OpenAI(
+        base_url=endpoint.base_url,
+        api_key=endpoint.api_key,
+        timeout=settings.model_timeout_s,
+        max_retries=MODEL_MAX_RETRIES,
+    )
+
+
+def sends_dimensions(provider: ModelProvider, model: str) -> bool:
+    """Whether to pass `dimensions` on embedding calls: text-embedding-3 models and Azure
+    deployments (named freely, but created from those models) take it; local models such as
+    qwen3-embedding may reject it."""
+    return provider is ModelProvider.AZURE_OPENAI or "text-embedding-3" in model
+
+
+def build_embedder(settings: Settings, telemetry: Telemetry) -> OpenAICompatEmbedder:
+    provider = settings.embedding_provider
+    return OpenAICompatEmbedder(
+        build_client(resolve_endpoint(provider, settings), settings),
+        model=settings.embedding_model,
+        dimension=settings.embedding_dim,
+        provider=provider.value,
+        send_dimensions=sends_dimensions(provider, settings.embedding_model),
+        telemetry=telemetry,
     )

@@ -40,6 +40,8 @@ dependencies = [
   "httpx>=0.28",
   "psycopg[binary,pool]>=3.2",
   "pgvector>=0.3",
+  # Embeddings (and later chat/vision) through one OpenAI-compatible client.
+  "openai>=3.0",
   "pypdfium2>=4.30",
   # Assistant: LangGraph agent; langchain-openai reaches Azure OpenAI, OpenAI and Ollama.
   "langgraph>=1.2",

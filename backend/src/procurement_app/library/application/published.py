@@ -75,6 +75,39 @@ class SearchPassages:
 
 
 @dataclass(frozen=True, slots=True)
+class ReadyDocument:
+    """What the assistant may say about a selected document: no file names, no statuses."""
+
+    document_id: UUID
+    title: str
+    revision: str | None
+    page_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class ListReadyDocuments:
+    """The catalog view for the qa context: only documents that are ready, in the order given."""
+
+    documents: DocumentRepository
+
+    def execute(self, document_ids: Sequence[UUID]) -> list[ReadyDocument]:
+        found: list[ReadyDocument] = []
+        for document_id in document_ids:
+            doc = self.documents.get(document_id)
+            if doc is None or not doc.is_searchable or doc.page_count is None:
+                continue
+            found.append(
+                ReadyDocument(
+                    document_id=doc.id,
+                    title=doc.display_title,
+                    revision=doc.metadata.revision,
+                    page_count=doc.page_count,
+                )
+            )
+        return found
+
+
+@dataclass(frozen=True, slots=True)
 class DocumentFiles:
     documents: DocumentRepository
     blobs: BlobStore

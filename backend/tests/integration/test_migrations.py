@@ -40,13 +40,13 @@ def test_migrations_apply_once_and_the_second_run_is_a_noop(scratch_conn: Connec
     assert first and first[0] == "0001_documents_jobs.sql"
     assert second == []
     assert applied(scratch_conn) == first
-    assert {"documents", "jobs", "schema_migrations"} <= tables(scratch_conn)
+    assert {"documents", "jobs", "chunks", "chunk_vectors"} <= tables(scratch_conn)
 
 
 def test_two_runners_starting_together_apply_each_file_once(
     database_url: str, scratch_conn: Connection[Any]
 ) -> None:
-    options = f"-c search_path={current_schema(scratch_conn)}"
+    options = f"-c search_path={current_schema(scratch_conn)},public"
     results: list[list[str]] = []
     barrier = threading.Barrier(2)
 
@@ -120,7 +120,7 @@ def test_runner_statements_carry_the_app_tid_comment(
         psycopg.connect(
             database_url,
             autocommit=True,
-            options=f"-c search_path={current_schema(scratch_conn)}",
+            options=f"-c search_path={current_schema(scratch_conn)},public",
             cursor_factory=Recording,
         ) as conn,
     ):
