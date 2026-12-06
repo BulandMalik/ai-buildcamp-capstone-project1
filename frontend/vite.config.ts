@@ -13,6 +13,6 @@ export default defineConfig(({ mode }) => {
     // This avoids CORS. In Docker, nginx (frontend/nginx.conf) does this job instead.
     server: { proxy: { "/api": env.DEV_API_PROXY_TARGET || "http://localhost:8000" } },
     // Vitest, the test runner, runs tests in a simulated browser DOM (jsdom), not a real browser.
-    test: { environment: "jsdom" },
+    test: { environment: "jsdom", setupFiles: ["./src/test-setup.ts"] },
   };
 });

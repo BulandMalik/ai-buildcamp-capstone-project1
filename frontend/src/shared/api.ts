@@ -4,7 +4,7 @@
 // app_tid: one id per user action, sent as `X-App-Tid` and as a W3C `traceparent`, so
 // the API, worker, Postgres, Langfuse and (later) OpenTelemetry all use it as the
 // trace id. The API echoes it back; errors show it so a user can report it.
-import { config } from "./config";
+import { config } from "../config";
 
 // Shape of the backend's /health response.
 export type Health = { status: string; version: string };
@@ -43,9 +43,30 @@ export class ApiError extends Error {
     // `readonly` in a constructor parameter makes it a public field of the same name.
     readonly status: number,
     readonly appTid: string,
+    // The backend's `detail` text when it sent a plain string (what a user can act on).
+    readonly detail?: string,
   ) {
     // The message includes status and ref (the app_tid) so a user can report it.
     super(`${message} (status ${status}, ref ${appTid})`);
+  }
+}
+
+/** The user-facing text of any error, plus the ref (app_tid) when the API gave one. */
+export function describeError(error: unknown): { message: string; appTid?: string } {
+  if (error instanceof ApiError) {
+    return { message: error.detail ?? `Request failed (status ${error.status})`, appTid: error.appTid };
+  }
+  return { message: error instanceof Error ? error.message : String(error) };
+}
+
+// FastAPI sends `{"detail": "text"}` for our own errors (a list for validation errors).
+async function readDetail(res: Response): Promise<string | undefined> {
+  try {
+    const body: unknown = await res.json();
+    const detail = (body as { detail?: unknown } | null)?.detail;
+    return typeof detail === "string" ? detail : undefined;
+  } catch {
+    return undefined; // not JSON (for example an nginx error page)
   }
 }
 
@@ -70,7 +91,7 @@ export async function apiFetch(
   // Make the real request with the merged headers.
   const res = await fetch(path, { ...rest, headers: merged });
   // fetch() does not throw on 4xx/5xx, so turn them into an ApiError ourselves.
-  if (!res.ok) throw new ApiError(`${path} failed`, res.status, appTid);
+  if (!res.ok) throw new ApiError(`${path} failed`, res.status, appTid, await readDetail(res));
   return res;
 }
 
