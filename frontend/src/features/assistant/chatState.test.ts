@@ -65,3 +65,14 @@ test("history is capped at the newest 20 messages", () => {
   expect(history[0].content).toBe("q5");
   expect(history[19].content).toBe("a14");
 });
+
+test("a question asked with a region keeps where it was asked, one asked without keeps none", () => {
+  const region = { documentId: "doc-a", page: 3, bbox: [0.1, 0.1, 0.5, 0.5] as [number, number, number, number], label: "Figure" };
+  const state = run([
+    { type: "ask", question: "which pin is CLK?", region },
+    { type: "final", answer: answer("Pin 6 [1].") },
+    { type: "ask", question: "and VDD?" },
+  ]);
+  expect(state.turns[0].region).toEqual({ documentId: "doc-a", page: 3, label: "Figure" });
+  expect(state.turns[1].region).toBeNull();
+});

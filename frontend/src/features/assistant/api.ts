@@ -2,7 +2,7 @@
 // (step*, token*, then final or error). Goes through apiFetch for the app_tid headers.
 import { apiFetch, apiUrl } from "../../shared/api";
 import { readSse } from "../../shared/sse";
-import type { BBox, ContentSource } from "../../shared/types";
+import type { BBox, ContentSource, SelectedRegion } from "../../shared/types";
 
 export type AnswerKind = "cited" | "general" | "library" | "not_found" | "refused";
 
@@ -29,7 +29,13 @@ export type ChatEvent =
   | { type: "error"; message: string };
 
 export type ChatTurn = { role: "user" | "assistant"; content: string };
-export type ChatRequest = { question: string; documentIds: string[]; history: ChatTurn[] };
+export type ChatRequest = {
+  question: string;
+  documentIds: string[];
+  history: ChatTurn[];
+  /** Diagram mode: the region the question is about (its document is one of `documentIds`). */
+  region?: SelectedRegion | null;
+};
 
 // The wire format is ours, but a malformed frame must not crash the UI: unknown or broken
 // frames are skipped, and a stream without final or error is reported by the caller.
@@ -64,6 +70,9 @@ export async function streamChat(
       question: request.question,
       document_ids: request.documentIds,
       history: request.history,
+      ...(request.region
+        ? { region: { document_id: request.region.documentId, page: request.region.page, bbox: request.region.bbox } }
+        : {}),
     }),
     signal: options.signal,
     appTid: options.appTid,

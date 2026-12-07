@@ -253,3 +253,110 @@ test("answer text is shown as text, never as HTML", async () => {
   expect(document.querySelector("img")).toBeNull();
   expect(document.querySelector("script")).toBeNull();
 });
+
+// ---- Diagram mode (AC7)
+
+const REGION = { documentId: DOC_A, page: 3, bbox: [0.1, 0.2, 0.5, 0.6] as [number, number, number, number], label: "Figure" };
+
+const diagramOn = (bus: ReturnType<typeof renderChat>, region: typeof REGION | null = REGION) =>
+  act(() => {
+    bus.emit("diagram:mode", { enabled: true });
+    if (region) bus.emit("region:selected", { region });
+  });
+
+test("the diagram mode toggle tells the bus and follows it", () => {
+  mockFetch(() => sseResponse([]));
+  const bus = renderChat();
+  const modes: boolean[] = [];
+  bus.on("diagram:mode", ({ enabled }) => modes.push(enabled));
+  const toggle = screen.getByRole("button", { name: "Diagram mode" });
+  expect(toggle.getAttribute("aria-pressed")).toBe("false");
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByText(/Select a figure or table in the viewer/)).toBeTruthy();
+  act(() => bus.emit("diagram:mode", { enabled: false })); // switched off in the viewer
+  expect(toggle.getAttribute("aria-pressed")).toBe("false");
+  expect(modes).toEqual([true, false]);
+});
+
+test("in diagram mode the selected region goes with the question and is cited as approximate", async () => {
+  const answer = final({
+    text: "CLK is pin 6 [1] (approximate).",
+    citations: [citation({ source: "vision_model", bboxes: [REGION.bbox], snippet: "CLK 6" })] as never,
+  });
+  const { calls } = mockFetch(() => sseResponse([frame("final", answer)]));
+  const bus = renderChat();
+  const opened = vi.fn();
+  bus.on("citation:open", opened);
+  diagramOn(bus);
+
+  const pill = screen.getByLabelText("Active region");
+  expect(pill.textContent).toContain("Region: ESD5581, page 3 (figure)");
+  ask("which pin is CLK?");
+  await screen.findByRole("button", { name: "Citation 1: ESD5581, page 3 (approximate)" });
+
+  expect(JSON.parse(calls[0].init.body as string)).toEqual({
+    question: "which pin is CLK?",
+    document_ids: [DOC_A],
+    history: [],
+    region: { document_id: DOC_A, page: 3, bbox: [0.1, 0.2, 0.5, 0.6] },
+  });
+  expect(screen.getByText("Diagram region · p.3")).toBeTruthy(); // badge on the turn
+  expect(within(await screen.findByLabelText("Sources")).getByText("approximate", { exact: false })).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "Citation 1: ESD5581, page 3 (approximate)" }));
+  expect(opened).toHaveBeenCalledWith({ documentId: DOC_A, page: 3, bboxes: [REGION.bbox], source: "vision_model" });
+});
+
+test("the region stays selected for a follow-up question", async () => {
+  const { calls } = mockFetch(() => sseResponse([frame("final", final())]));
+  const bus = renderChat();
+  diagramOn(bus);
+  ask("first?");
+  await waitFor(() => expect((screen.getByLabelText("Question") as HTMLTextAreaElement).disabled).toBe(false));
+  ask("second?");
+  await waitFor(() => expect(calls).toHaveLength(2));
+  expect(JSON.parse(calls[1].init.body as string).region.page).toBe(3);
+});
+
+test("without diagram mode a selected region is not sent and no pill shows", async () => {
+  const { calls } = mockFetch(() => sseResponse([frame("final", final())]));
+  const bus = renderChat();
+  act(() => bus.emit("region:selected", { region: REGION }));
+  expect(screen.queryByLabelText("Active region")).toBeNull();
+  ask();
+  await waitFor(() => expect(calls).toHaveLength(1));
+  expect("region" in JSON.parse(calls[0].init.body as string)).toBe(false);
+  expect(screen.queryByText(/Diagram region/)).toBeNull();
+});
+
+test("diagram mode without a selection sends a normal question", async () => {
+  const { calls } = mockFetch(() => sseResponse([frame("final", final())]));
+  const bus = renderChat();
+  diagramOn(bus, null);
+  ask();
+  await waitFor(() => expect(calls).toHaveLength(1));
+  expect("region" in JSON.parse(calls[0].init.body as string)).toBe(false);
+});
+
+test("a region of a document that is not ticked is not sent, and a hint says why", async () => {
+  const { calls } = mockFetch(() => sseResponse([frame("final", final())]));
+  const bus = renderChat();
+  diagramOn(bus, { ...REGION, documentId: "22222222-2222-4222-8222-222222222222" });
+  expect(screen.queryByLabelText("Active region")).toBeNull();
+  expect(screen.getByText(/not ticked in the library/)).toBeTruthy();
+  ask();
+  await waitFor(() => expect(calls).toHaveLength(1));
+  expect("region" in JSON.parse(calls[0].init.body as string)).toBe(false);
+});
+
+test("the pill's clear button clears the region for everyone", () => {
+  mockFetch(() => sseResponse([]));
+  const bus = renderChat();
+  const regions: unknown[] = [];
+  bus.on("region:selected", ({ region }) => regions.push(region));
+  diagramOn(bus);
+  fireEvent.click(screen.getByRole("button", { name: "Clear region" }));
+  expect(regions.at(-1)).toBeNull();
+  expect(screen.queryByLabelText("Active region")).toBeNull();
+});
