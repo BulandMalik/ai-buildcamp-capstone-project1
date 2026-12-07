@@ -1,4 +1,4 @@
-"""Library use cases for the document registry: upload, list, get, file, delete.
+"""Library use cases for the document registry: upload, list, get, file, delete, retry.
 
 Each use case receives its ports through `__init__` and knows nothing about HTTP or SQL.
 """
@@ -23,7 +23,12 @@ from procurement_app.library.application.ports import (
     PdfInspector,
 )
 from procurement_app.library.application.published import DocumentNotFoundError, blob_key
-from procurement_app.library.domain.models import Document, ElementKind, StoredElement
+from procurement_app.library.domain.models import (
+    Document,
+    DocumentStatus,
+    ElementKind,
+    StoredElement,
+)
 from procurement_app.library.domain.upload import (
     EncryptedPdfError,
     TooManyPagesError,
@@ -229,3 +234,45 @@ class DeleteDocument:
         except OSError:
             # The document is gone for the user; an orphan blob is only wasted disk.
             logger.exception("document %s deleted but its blob could not be removed", document_id)
+
+
+class DocumentNotRetryableError(Exception):
+    """Raised when a retry is requested for a document that has not failed."""
+
+
+class RetryDocument:
+    """Put a `failed` document back in the queue: requeue it, then enqueue a new job that
+    carries the request's app_tid. If the job cannot be enqueued the document is saved as
+    failed again, so it never sits `queued` without a job."""
+
+    def __init__(
+        self,
+        documents: DocumentRepository,
+        queue: JobQueue,
+        telemetry: Telemetry | None = None,
+    ) -> None:
+        self._documents = documents
+        self._queue = queue
+        self._t = telemetry or NoopTelemetry()
+
+    def execute(self, document_id: UUID) -> Document:
+        """Raises DocumentNotFoundError, or DocumentNotRetryableError unless `failed`."""
+        document = self._documents.get(document_id)
+        if document is None:
+            self._t.count(kpis.RETRIES, outcome="rejected")
+            raise DocumentNotFoundError(str(document_id))
+        if document.status is not DocumentStatus.FAILED:
+            self._t.count(kpis.RETRIES, outcome="rejected")
+            raise DocumentNotRetryableError(
+                f"only a failed document can be retried; this one is {document.status}"
+            )
+        with measured(self._t, kpis.RETRIES) as m:
+            queued = document.requeue()
+            self._documents.save(queued)
+            try:
+                self._queue.enqueue(document_id, current_or_new_app_tid())
+            except Exception:
+                self._documents.save(document)  # back to failed, with its error and stage
+                raise
+            m.outcome = "accepted"
+        return queued

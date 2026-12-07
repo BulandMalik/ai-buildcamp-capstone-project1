@@ -31,6 +31,7 @@ from procurement_app.library.domain.models import (
     DocumentStatus,
     Element,
     ElementKind,
+    IndexingStep,
     ParsedDocument,
     TableData,
 )
@@ -323,6 +324,35 @@ def test_metadata_and_progress_round_trip_and_update_never_recreates_a_row(pool:
     repo.delete(doc.id)
     assert repo.update(doc.report_progress(4, 16)) is False
     assert repo.get(doc.id) is None
+
+
+def test_indexing_step_and_failed_stage_round_trip_and_old_rows_still_load(pool: Pool) -> None:
+    repo = PgDocumentRepository(pool)
+    doc = document().start_parsing().start_indexing(4)
+    repo.save(doc)
+
+    embedding = doc.report_step(IndexingStep.EMBEDDING)
+    assert repo.update(embedding) is True
+    loaded = repo.get(doc.id)
+    assert loaded == embedding and loaded.stage == "embedding"
+    assert rows(pool, "SELECT stage_progress FROM documents") == [({"step": "embedding"},)]
+
+    failed = embedding.mark_failed("boom")
+    repo.save(failed)
+    loaded = repo.get(doc.id)
+    assert loaded == failed and loaded.failed_stage == "embedding" and loaded.step is None
+
+    repo.save(failed.requeue())
+    assert rows(pool, "SELECT stage_progress FROM documents") == [({},)]
+
+    with pool.connection() as conn:  # a row written before this feature, or by a newer one
+        conn.execute("UPDATE documents SET stage_progress = '{}'::jsonb")
+    old = repo.get(doc.id)
+    assert old is not None and old.step is None and old.failed_stage is None
+    with pool.connection() as conn:
+        conn.execute('UPDATE documents SET stage_progress = \'{"step": "future"}\'::jsonb')
+    unknown = repo.get(doc.id)
+    assert unknown is not None and unknown.step is None
 
 
 def test_elements_round_trip_in_reading_order_with_tables_and_filters(pool: Pool) -> None:

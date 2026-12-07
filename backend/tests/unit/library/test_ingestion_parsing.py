@@ -39,12 +39,13 @@ def el(
 
 
 class StatusRecordingRepo(FakeDocumentRepository):
-    """Remembers every status saved and every progress update, in order."""
+    """Remembers every status saved, every parse-progress update and every indexing step."""
 
     def __init__(self) -> None:
         super().__init__()
         self.saved: list[DocumentStatus] = []
         self.updates: list[tuple[DocumentStatus, tuple[int, int] | None]] = []
+        self.steps: list[str] = []
         self.tids: list[str | None] = []
 
     def save(self, document: Document) -> None:
@@ -54,6 +55,10 @@ class StatusRecordingRepo(FakeDocumentRepository):
     def update(self, document: Document) -> bool:
         from procurement_app.shared.telemetry import current_app_tid
 
+        if document.step is not None:
+            self.steps.append(document.step.value)
+        if document.status is not DocumentStatus.PARSING:
+            return super().update(document)
         progress = document.progress
         self.updates.append(
             (document.status, (progress.pages_done, progress.pages_total) if progress else None)

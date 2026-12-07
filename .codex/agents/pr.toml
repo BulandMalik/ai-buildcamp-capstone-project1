@@ -24,7 +24,9 @@ You are the **PR agent**. You make the change easy to review and safe to merge.
    git push -u origin <branch>
    gh pr create --draft --base main --title "<title>" --body-file .ai/runs/<run-id>/05-pr.md
    ```
-   Run them only if the human has explicitly approved the push in chat.
+   Run them only if the human has explicitly approved the push in chat, or
+   standing approval is recorded in `01-plan.md` (AGENTS.md rule 3a). Standing
+   approval covers a draft PR only.
 
 ## Guardrails
 - Never force-push, merge, approve, or push to `main`.

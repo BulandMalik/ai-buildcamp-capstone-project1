@@ -24,6 +24,7 @@ HTTP_DURATION = _kpi("http.duration", H, "s", "API request duration", "route", "
 
 # ---- Library: upload and ingestion
 UPLOADS = _kpi("documents.uploads", C, "1", "accepted | duplicate | rejected", "outcome")
+RETRIES = _kpi("documents.retries", C, "1", "accepted | rejected", "outcome")
 INGEST_STAGE_RUNS = _kpi(
     "ingestion.stage.runs", C, "1", "parse/enrich/chunk/embed/index runs", "stage", "outcome"
 )

@@ -17,10 +17,17 @@ from procurement_app.library.application.documents import (
     GetDocumentFile,
     ListDocuments,
     ListElements,
+    RetryDocument,
     UploadDocument,
 )
 from procurement_app.library.application.published import blob_key
-from procurement_app.library.domain.models import DocumentMetadata, Element, ElementKind
+from procurement_app.library.domain.models import (
+    DocumentMetadata,
+    DocumentStatus,
+    Element,
+    ElementKind,
+    IndexingStep,
+)
 from procurement_app.shared import kpis
 from procurement_app.shared.kernel import BBox, ContentSource, Provenance
 from tests.fakes import (
@@ -75,6 +82,7 @@ def api(tmp_path: Path) -> Api:
         get_document=GetDocument(repo),
         get_file=GetDocumentFile(repo, blobs),
         delete_document=DeleteDocument(repo, blobs),
+        retry_document=RetryDocument(repo, queue, telemetry),
         list_elements=ListElements(repo, elements),
         max_upload_bytes=MAX_BYTES,
     )
@@ -200,6 +208,7 @@ def test_unknown_id_is_404_everywhere(api: Api) -> None:
         ("GET", f"/api/documents/{missing}"),
         ("GET", f"/api/documents/{missing}/file"),
         ("DELETE", f"/api/documents/{missing}"),
+        ("POST", f"/api/documents/{missing}/retry"),
     ):
         resp = api.client.request(method, path)
         assert resp.status_code == 404, (method, path)
@@ -440,3 +449,73 @@ def test_metadata_and_progress_are_part_of_the_document(api: Api) -> None:
     ready = api.client.get(f"/api/documents/{doc_id}").json()
     assert ready["progress"] is None and ready["metadata"]["revision"] == "Rev. 6"
     assert api.client.get("/api/documents").json()[0]["metadata"]["part_family"] == "ESD5581"
+
+
+def _fail(api: Api, doc_id: str, step: IndexingStep | None) -> None:
+    doc = api.repo.docs[UUID(doc_id)].start_parsing()
+    if step is not None:
+        doc = doc.start_indexing(2).report_step(step)
+    api.repo.save(doc.mark_failed("processing failed because of an internal error"))
+
+
+def test_a_document_reports_its_stage_and_where_it_failed(api: Api) -> None:
+    doc_id = api.client.post("/api/documents", files={"file": ("a.pdf", PDF)}).json()["id"]
+    body = api.client.get(f"/api/documents/{doc_id}").json()
+    assert (body["stage"], body["failed_stage"]) == ("queued", None)
+
+    indexing = api.repo.docs[UUID(doc_id)].start_parsing().start_indexing(2)
+    api.repo.save(indexing.report_step(IndexingStep.EMBEDDING))
+    listed = api.client.get("/api/documents").json()[0]
+    assert (listed["status"], listed["stage"]) == ("indexing", "embedding")
+
+    _fail_from(api, doc_id)
+    failed = api.client.get(f"/api/documents/{doc_id}").json()
+    assert (failed["status"], failed["stage"], failed["failed_stage"]) == (
+        "failed",
+        "failed",
+        "embedding",
+    )
+
+
+def _fail_from(api: Api, doc_id: str) -> None:
+    api.repo.save(api.repo.docs[UUID(doc_id)].mark_failed("processing failed"))
+
+
+def test_retry_requeues_a_failed_document_with_a_new_job_for_the_request_tid(api: Api) -> None:
+    tid = "d" * 32
+    doc_id = api.client.post("/api/documents", files={"file": ("a.pdf", PDF)}).json()["id"]
+    _fail(api, doc_id, IndexingStep.EMBEDDING)
+    assert api.client.get(f"/api/documents/{doc_id}").json()["failed_stage"] == "embedding"
+
+    resp = api.client.post(f"/api/documents/{doc_id}/retry", headers={"X-App-Tid": tid})
+
+    assert resp.status_code == 202
+    body = resp.json()
+    assert (body["status"], body["error"], body["failed_stage"]) == ("queued", None, None)
+    assert len(api.queue.jobs) == 2
+    assert api.queue.jobs[-1].document_id == UUID(doc_id) and api.queue.jobs[-1].app_tid == tid
+    assert api.repo.docs[UUID(doc_id)].status is DocumentStatus.QUEUED
+    assert api.telemetry.labels_of(kpis.RETRIES) == [{"outcome": "accepted"}]
+
+
+def test_retry_of_a_document_that_has_not_failed_is_409(api: Api) -> None:
+    doc_id = api.client.post("/api/documents", files={"file": ("a.pdf", PDF)}).json()["id"]
+
+    resp = api.client.post(f"/api/documents/{doc_id}/retry")
+
+    assert resp.status_code == 409 and "failed" in resp.json()["detail"]
+    assert len(api.queue.jobs) == 1
+
+
+def test_retry_when_the_queue_is_down_keeps_the_document_failed(api: Api) -> None:
+    doc_id = api.client.post("/api/documents", files={"file": ("a.pdf", PDF)}).json()["id"]
+    _fail(api, doc_id, None)
+
+    def broken(document_id: UUID, app_tid: str) -> None:
+        raise ConnectionError("queue down")
+
+    api.queue.enqueue = broken  # type: ignore[method-assign]
+    client = TestClient(api.client.app, base_url="http://localhost", raise_server_exceptions=False)
+
+    assert client.post(f"/api/documents/{doc_id}/retry").status_code == 500
+    assert api.repo.docs[UUID(doc_id)].status is DocumentStatus.FAILED
