@@ -9,11 +9,13 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from procurement_app.diagram.application.ports import VisionModelError
 from procurement_app.qa.application.ports import (
     Assistant,
     AssistantRequest,
     FinalEvent,
     LibraryEntry,
+    SelectedRegion,
     StepEvent,
     TokenEvent,
 )
@@ -21,11 +23,12 @@ from procurement_app.qa.application.workflow import WorkflowAssistant
 from procurement_app.qa.domain.models import AnswerKind, ChatMessage
 from procurement_app.qa.domain.scope import NOT_FOUND_MESSAGE, REFUSAL_MESSAGE, Topic
 from procurement_app.shared import kpis
-from procurement_app.shared.kernel import ContentSource
+from procurement_app.shared.kernel import BBox, ContentSource, PageOutOfRangeError
 from tests.conftest import make_passage
 from tests.fakes import (
     FakeDocumentCatalog,
     FakePassageSearch,
+    FakeRegionAnswerer,
     FakeScopeClassifier,
     RecordingTelemetry,
 )
@@ -45,6 +48,7 @@ def _setup(
     reply: str,
     topic: Topic = Topic.COMPONENT_SPECS,
     telemetry: RecordingTelemetry | None = None,
+    regions: FakeRegionAnswerer | None = None,
 ) -> tuple[WorkflowAssistant, SpyModel, UUID]:
     doc = uuid4()
     passage = replace(make_passage("VDD max 3.47 V", page=5), document_id=doc)
@@ -54,6 +58,7 @@ def _setup(
         scope=FakeScopeClassifier(topic=topic),
         passages=FakePassageSearch(passages=[passage]),
         catalog=FakeDocumentCatalog(entries=[LibraryEntry(doc, "SiT7101", "Rev. 1.0", 16)]),
+        regions=regions,
         telemetry=telemetry,
     )
     return assistant, model, doc
@@ -197,3 +202,35 @@ def test_a_source_marked_as_read_from_a_figure_is_labelled_approximate() -> None
     final = assistant.run(AssistantRequest("Voltage at 1 A?", (doc,)))
     assert "approximate (read from a figure)" in model.seen[0][-1].content
     assert final.answer.citations[0].marker == 1
+
+
+def _region_setup(
+    answerer: FakeRegionAnswerer,
+) -> tuple[WorkflowAssistant, SpyModel, UUID, SelectedRegion]:
+    assistant, model, doc = _setup("About 0.55 V at 1 A [1] (approximate).", regions=answerer)
+    return assistant, model, doc, SelectedRegion(doc, 3, BBox(0.1, 0.1, 0.5, 0.5))
+
+
+def test_a_selected_region_is_asked_and_becomes_source_one() -> None:
+    answerer = FakeRegionAnswerer()
+    assistant, model, doc, region = _region_setup(answerer)
+    final = assistant.run(AssistantRequest("VF at 1 A?", (doc,), region=region))
+    assert answerer.asked == ["VF at 1 A?"]
+    assert final.sources[0].source is ContentSource.VISION_MODEL
+    assert final.sources[0].provenance[0].page == 3
+    assert final.answer.citations[0].page == 3
+    assert "approximate" in model.seen[0][-1].content
+
+
+def test_an_unreadable_region_falls_back_to_search_results() -> None:
+    answerer = FakeRegionAnswerer(error=PageOutOfRangeError("page 3 is outside 1..2"))
+    assistant, _, doc, region = _region_setup(answerer)
+    final = assistant.run(AssistantRequest("VF at 1 A?", (doc,), region=region))
+    assert [s.source for s in final.sources] == [ContentSource.TEXT_LAYER]
+
+
+def test_a_vision_failure_surfaces_from_the_workflow() -> None:
+    answerer = FakeRegionAnswerer(error=VisionModelError("vision request failed (HTTP 429)"))
+    assistant, _, doc, region = _region_setup(answerer)
+    with pytest.raises(VisionModelError):
+        assistant.run(AssistantRequest("VF at 1 A?", (doc,), region=region))

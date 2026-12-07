@@ -240,3 +240,20 @@ def test_the_assistant_engine_is_chosen_by_settings_and_the_chat_route_is_mounte
 
     app = create_app(build_container(Settings(_env_file=None)))
     assert "/api/chat" in app.openapi()["paths"]
+
+
+def test_the_region_route_is_mounted_and_the_diagram_use_case_reaches_both_engines() -> None:
+    from procurement_app.qa.adapters.outbound.langgraph_assistant import LangGraphAssistant
+    from procurement_app.qa.application.workflow import WorkflowAssistant
+
+    container = build_container(Settings(_env_file=None))
+    assert "/api/documents/{document_id}/regions/ask" in create_app(container).openapi()["paths"]
+    assert container.diagram.ask_region.files is container.library.files
+    assert container.diagram.ask_region.dpi == container.settings.region_render_dpi
+    agent = container.qa.assistant
+    assert isinstance(agent, LangGraphAssistant)
+    assert agent._regions is container.diagram.ask_region
+
+    workflow = build_container(Settings(_env_file=None, qa_engine="workflow"))
+    assert isinstance(workflow.qa.assistant, WorkflowAssistant)
+    assert workflow.qa.assistant._regions is workflow.diagram.ask_region

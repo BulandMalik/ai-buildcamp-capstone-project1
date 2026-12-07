@@ -22,4 +22,11 @@ class PageRenderer(Protocol):
 
 
 class VisionModel(Protocol):
-    def ask(self, image_png: bytes, question: str, context: str) -> str: ...
+    def ask(self, image_png: bytes, question: str, context: str) -> str:
+        """Answer `question` about the image. Raises `VisionModelError` on provider failure."""
+        ...
+
+
+class VisionModelError(RuntimeError):
+    """The vision provider failed or returned nothing usable. Adapters raise it with a
+    message that is safe to log: no API key, no image data, no SDK message."""

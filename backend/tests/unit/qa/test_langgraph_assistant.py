@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
+from procurement_app.diagram.application.ports import VisionModelError
 from procurement_app.qa.adapters.outbound.langgraph_assistant import LangGraphAssistant
 from procurement_app.qa.adapters.outbound.llm_scope_classifier import LlmScopeClassifier
 from procurement_app.qa.application.ports import (
@@ -18,8 +19,14 @@ from procurement_app.qa.application.ports import (
 )
 from procurement_app.qa.application.prompts import SYSTEM_PROMPT, format_sources
 from procurement_app.qa.domain.models import AnswerKind, ChatMessage
-from procurement_app.qa.domain.scope import Topic
-from procurement_app.shared.kernel import BBox, ContentSource
+from procurement_app.qa.domain.scope import NOT_FOUND_MESSAGE, Topic
+from procurement_app.shared.kernel import (
+    BBox,
+    ContentSource,
+    DocumentNotFoundError,
+    DocumentNotReadyError,
+    PageOutOfRangeError,
+)
 from tests.conftest import make_passage
 from tests.fakes import (
     FakeDocumentCatalog,
@@ -162,6 +169,59 @@ def test_region_tool_only_in_diagram_mode_and_cited_as_approximate() -> None:
     assert final.sources[0].source is ContentSource.VISION_MODEL
     assert final.answer.citations[0].page == 3
     assert "approximate" in str(llm.seen[1][-1].content)
+
+
+def test_an_unreadable_region_becomes_a_tool_note_not_a_source() -> None:
+    doc = uuid4()
+    for error, wording in [
+        (DocumentNotFoundError("secret-id"), "no longer available"),
+        (DocumentNotReadyError("secret-id"), "not ready"),
+        (PageOutOfRangeError("page 9 is outside 1..3"), "page does not exist"),
+    ]:
+        assistant, llm, _ = _assistant(
+            [
+                tool_call("ask_about_selected_region", question="VF?"),
+                AIMessage(content=NOT_FOUND_MESSAGE),
+            ],
+            regions=FakeRegionAnswerer(error=error),
+        )
+        region = SelectedRegion(doc, 3, BBox(0.1, 0.1, 0.5, 0.5))
+        final = assistant.run(AssistantRequest("VF?", (doc,), region=region))
+        note = str(llm.seen[1][-1].content)
+        assert wording in note and "secret-id" not in note
+        assert final.sources == ()
+
+
+def test_a_vision_provider_failure_is_not_swallowed() -> None:
+    doc = uuid4()
+    assistant, _, _ = _assistant(
+        [tool_call("ask_about_selected_region", question="VF?")],
+        regions=FakeRegionAnswerer(error=VisionModelError("vision request failed (HTTP 429)")),
+    )
+    region = SelectedRegion(doc, 3, BBox(0.1, 0.1, 0.5, 0.5))
+    with pytest.raises(VisionModelError):
+        assistant.run(AssistantRequest("VF?", (doc,), region=region))
+
+
+def test_the_region_tool_is_not_offered_without_a_selected_region() -> None:
+    doc = uuid4()
+    assistant, llm, _ = _assistant(
+        [AIMessage(content="OUT_OF_SCOPE")], regions=FakeRegionAnswerer()
+    )
+    assistant.run(AssistantRequest("hi", (doc,)))
+    assert "ask_about_selected_region" not in llm.bound_tools[0]
+
+
+def test_region_request_validation() -> None:
+    doc, other = uuid4(), uuid4()
+    box = BBox(0.1, 0.1, 0.5, 0.5)
+    assert AssistantRequest("q", (doc,), region=SelectedRegion(doc, 1, box)).region is not None
+    with pytest.raises(ValueError, match="one of the selected documents"):
+        AssistantRequest("q", (doc,), region=SelectedRegion(other, 1, box))
+    with pytest.raises(ValueError, match="too small"):
+        SelectedRegion(doc, 1, BBox(0.1, 0.1, 0.11, 0.11))
+    with pytest.raises(ValueError, match="page"):
+        SelectedRegion(doc, 0, box)
 
 
 def test_history_is_passed_to_the_model() -> None:

@@ -15,18 +15,19 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Iterator
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from procurement_app.qa.application.ports import (
     Assistant,
     AssistantEvent,
     AssistantRequest,
     FinalEvent,
+    SelectedRegion,
     StepEvent,
     TokenEvent,
 )
@@ -48,10 +49,28 @@ class TurnIn(BaseModel):
     content: str = Field(min_length=1, max_length=4000)
 
 
+class RegionIn(BaseModel):
+    """The region selected in diagram mode: page is 1-based, bbox is [x0, y0, x1, y1]
+    normalized to [0, 1] with a top-left origin."""
+
+    document_id: UUID
+    page: int = Field(ge=1)
+    bbox: Annotated[list[float], Field(min_length=4, max_length=4)]
+
+    def to_region(self) -> SelectedRegion:
+        return SelectedRegion(self.document_id, self.page, BBox(*self.bbox))
+
+    @model_validator(mode="after")
+    def _valid_region(self) -> RegionIn:
+        self.to_region()  # BBox and SelectedRegion raise ValueError: outside [0, 1], no area, tiny
+        return self
+
+
 class ChatIn(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     document_ids: list[UUID] = Field(min_length=1, max_length=MAX_DOCUMENTS)
     history: list[TurnIn] = Field(default_factory=list, max_length=MAX_HISTORY)
+    region: RegionIn | None = None  # set in diagram mode
 
     @field_validator("question")
     @classmethod
@@ -61,11 +80,18 @@ class ChatIn(BaseModel):
             raise ValueError("question must not be blank")
         return value
 
+    @model_validator(mode="after")
+    def _region_in_selected_documents(self) -> ChatIn:
+        if self.region is not None and self.region.document_id not in self.document_ids:
+            raise ValueError("region.document_id must be one of document_ids")
+        return self
+
     def to_request(self) -> AssistantRequest:
         return AssistantRequest(
             question=self.question,
             document_ids=tuple(self.document_ids),
             history=tuple(ChatMessage(t.role, t.content) for t in self.history),
+            region=self.region.to_region() if self.region else None,
         )
 
 
