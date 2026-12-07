@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6 · Build, test, run, deploy — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Build &amp; operate › 6</div>
+<h1>6 · Build, test, run, deploy</h1>
+<p class="lede">What was actually run for this KB on 2026-12-06 (commit <code>2846145</code>), the shortest local loop that works without a model or Docling, how the compose stack is deployed, where secrets live, how to read logs, and how to recover from the failures seen.</p>
+<div class="toc"></div>
+
+<h2 id="results">Test results (verified)</h2>
+<div class="table-wrap"><table>
+<tr><th>Gate</th><th>Command</th><th>Result 2026-12-06</th></tr>
+<tr><td>Lint, format, types, unit + architecture tests, coverage, frontend</td><td><code>make ai-test</code></td><td><span class="tag verified">PASS</span> ruff clean; 166 files formatted; mypy: no issues in 164 files; <strong>700 passed</strong>, 54 deselected (integration + docling markers); coverage <strong>91.35 %</strong>; frontend typecheck OK; vitest <strong>120 passed</strong> in 11 files</td></tr>
+<tr><td>Integration (real Postgres 17.12 + pgvector 0.8.7)</td><td><code>uv run pytest -m integration</code> against a throwaway container</td><td><span class="tag verified">PASS</span> <strong>41 passed, 1 skipped</strong> (private region fixture absent)</td></tr>
+<tr><td>Security scans</td><td><code>make ai-security</code></td><td><span class="badge sec">FAIL</span> gitleaks, bandit, pip-audit, npm audit OK; <strong>semgrep: 5 findings</strong> <code>github-actions-mutable-action-tag</code> in <code>.github/workflows/ai-gates.yml</code> (lines 12, 18, 27, 35, 47) → make exits non-zero (<a href="07-gap-register.html#S-2">S-2</a>)</td></tr>
+<tr><td>Real Docling parser</td><td><code>make test-parser</code></td><td><strong>Not run</strong> — needs <code>uv sync --extra worker</code> (PyTorch) and model files</td></tr>
+<tr><td>Evals</td><td><code>make eval</code></td><td><strong>Not run</strong> — needs a model, Docling and private fixtures</td></tr>
+</table></div>
+<p>Local Python was 3.13.5 (images use 3.12; <a href="07-gap-register.html#M-7">M-7</a>). CI (<code>.github/workflows/ai-gates.yml</code>) runs <code>make ai-check</code>, <code>make ai-test</code>, gitleaks and <code>make ai-security</code> — no integration, Docling or eval jobs (<a href="07-gap-register.html#M-4">M-4</a>).</p>
+
+<h2 id="local-loop">Local loop (verified without a model)</h2>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  S["make setup<br/>(tools, deps, env files)"] --> DB["Postgres + pgvector<br/>make dev-db"]
+  DB --> API["make dev-api<br/>uvicorn :8000, migrations at startup"]
+  API --> W["worker<br/>python -m procurement_app.bootstrap.worker"]
+  API --> WEB["make dev-web<br/>Vite, /api proxied"]
+  API --> SMOKE["docs/kb/samples/smoke.sh"]
+  W --> DOC[("document status")]
+</pre>
+<figcaption>Figure 6a — Dev loop outside Docker (only the DB in a container).</figcaption>
+</figure>
+<ol class="steps">
+<li>One-time: <code>make setup</code> (checks tools, installs backend and frontend deps, creates the env files and fills local-only secrets with <code>scripts/gen-local-secrets.sh</code>; it never prints them and never edits model credentials — you add those). Never copy any of these values into code or docs.</li>
+<li>DB: <code>make dev-db</code> (container <code>procurement-dev-db</code> on <code>127.0.0.1:5432</code>; <code>db/init/</code> installs the <code>vector</code> extension).</li>
+<li>API: <code>make dev-api</code> → <code>curl -s http://127.0.0.1:8000/api/health</code> returns <code>{"status":"ok","version":…}</code>. Migrations 0001–0003 apply at startup.</li>
+<li>Without a model provider, set <code>PROCUREMENT_LLM_PROVIDER=ollama</code> and <code>PROCUREMENT_EMBEDDING_PROVIDER=ollama</code> with an unreachable base URL: the API starts, chat answers with an <code>error</code> event, and upload/list/retry/delete work.</li>
+<li>Synthetic datasheet: <code>cd backend &amp;&amp; PYTHONPATH=. uv run python ../docs/kb/samples/make_sample_datasheet.py /tmp/example-osc100.pdf</code> (invented part, one page).</li>
+<li>Smoke: <code>API=http://127.0.0.1:8000/api docs/kb/samples/smoke.sh /tmp/example-osc100.pdf</code> (one app_tid for the run, printed so you can grep the logs). Expected (observed): health 200; upload 202 then duplicate 200; non-PDF 400; retry of a queued document 409; region on unready document 409; cross-site POST 403; chat <code>event: error</code>.</li>
+<li>Worker (optional): <code>cd backend &amp;&amp; ../scripts/with-dev-env.sh uv run python -m procurement_app.bootstrap.worker</code>. Without the <code>worker</code> extra the document fails with "the PDF could not be parsed" (<a href="07-gap-register.html#C-1">C-1</a>); with it (<code>uv sync --extra worker</code>) the document goes to <code>ready</code> if an embedding model is reachable.</li>
+<li>UI: <code>make dev-web</code>.</li>
+</ol>
+<div class="callout"><p>For this KB the DB was a throwaway <code>pgvector/pgvector:pg17</code> container started with <code>--rm</code>, its password generated into a temporary file and deleted afterwards. Nothing from that run is in the repository.</p></div>
+
+<h2 id="troubleshooting">Troubleshooting</h2>
+<div class="table-wrap"><table>
+<tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr>
+<tr><td>Every document fails at parsing with "the PDF could not be parsed"; job <code>last_error</code> "parser process ended with exit status 1"</td><td>Worker without Docling or model files (seen locally)</td><td>Use the <code>worker</code> image or <code>uv sync --extra worker</code>; set <code>DOCLING_ARTIFACTS_PATH</code>; then retry each failed document (<a href="07-gap-register.html#C-1">C-1</a>)</td></tr>
+<tr><td>"parsing took longer than N minutes and was stopped"</td><td><code>PROCUREMENT_PARSE_TIMEOUT_S</code> too low for a long scanned PDF</td><td>Raise it (and <code>JOB_STALE_AFTER_S</code> follows), or add a GPU (<code>compose.gpu.yml</code>)</td></tr>
+<tr><td>Chat shows "The assistant could not answer right now…"</td><td>Provider down, wrong key/endpoint, rate limit, or <code>ALLOW_EXTERNAL_MODELS</code> not set</td><td>Find the app_tid in the UI error, grep the API log for its traceback</td></tr>
+<tr><td>Startup log: "stored vectors were made with embedding model(s) … configured model is …"</td><td>Embedding model changed</td><td>Restore the model or re-index (delete + re-upload) (<a href="07-gap-register.html#C-5">C-5</a>)</td></tr>
+<tr><td>Startup error <code>UnsupportedVectorStoreError</code></td><td>Vector store not <code>pgvector</code> or dim ≠ 1024</td><td>Only pgvector/1024 is implemented</td></tr>
+<tr><td>Startup error <code>UnsupportedOcrEngineError</code></td><td><code>OCR_ENGINE=vision_llm</code> or <code>azure_document_intelligence</code></td><td>Use <code>rapidocr</code>, <code>tesseract</code> or <code>off</code></td></tr>
+<tr><td>PDF viewer: "Setting up fake worker failed"</td><td><code>.mjs</code> served as <code>application/octet-stream</code></td><td>Fixed in <code>frontend/nginx.conf</code> (<code>types { text/javascript mjs; }</code>); rebuild the web image</td></tr>
+<tr><td>Upload 413 through the web port but not on :8000</td><td>nginx <code>client_max_body_size</code> lower than <code>MAX_UPLOAD_MB</code></td><td>Change both together</td></tr>
+<tr><td>400 "Invalid host header"</td><td>Host not in <code>PROCUREMENT_ALLOWED_HOSTS</code></td><td>Add the host name (localhost is always allowed)</td></tr>
+<tr><td>403 "requests from other websites are not allowed"</td><td>Cross-site POST/DELETE (browser <code>Sec-Fetch-Site</code>/<code>Origin</code>)</td><td>Call the API from the same origin or add the origin to <code>CORS_ORIGINS</code></td></tr>
+<tr><td><code>make ai-security</code> fails on semgrep</td><td>Actions pinned by tag, not SHA</td><td>Pin each <code>uses:</code> to a commit SHA (<a href="07-gap-register.html#S-2">S-2</a>)</td></tr>
+</table></div>
+
+<h2 id="deploy">Deploy (Docker Compose)</h2>
+<ol class="steps">
+<li><code>make secrets</code> once (fills local secrets into the env files), edit <code>backend/.env</code> for the model provider.</li>
+<li><code>make up</code> builds and starts the files in <code>COMPOSE_FILE</code> (<code>docker-compose.yml</code>: <code>db</code>, <code>api</code>, <code>worker</code>, <code>web</code>). <code>make up-all</code> adds Langfuse. Add-ons: <code>compose.gpu.yml</code>, <code>compose.ollama.yml</code>, <code>compose.ollama-gpu.yml</code>.</li>
+<li>Only <code>web</code> is published, on <code>127.0.0.1:${WEB_PORT:-8080}</code>; the DB and API are on the compose network only. The API image has a health check on <code>/api/health</code>; both app images run as user <code>app</code>.</li>
+<li>Migrations run at API and worker startup (forward-only). Roll back code by redeploying the previous images; schema changes are not rolled back (<a href="07-gap-register.html#M-5">M-5</a>).</li>
+<li>Before exposing beyond localhost: authentication (<a href="07-gap-register.html#S-1">S-1</a>), TLS and security headers (<a href="07-gap-register.html#S-8">S-8</a>), rate limits (<a href="07-gap-register.html#S-6">S-6</a>).</li>
+</ol>
+
+<h2 id="secrets">Secrets &amp; configuration</h2>
+<ul>
+<li>One <code>.env.example</code> per app (<code>backend/</code>, <code>frontend/</code>, <code>db/</code>) plus the root one for compose-shared values (DB credentials, Langfuse keys). Real <code>.env</code> files are git-ignored and must never be opened by tools or pasted anywhere.</li>
+<li>Backend settings are <code>PROCUREMENT_*</code> fields in <code>bootstrap/settings.py</code>; keys are <code>SecretStr</code>. Full list: <a href="08-reference.html#settings">8 · Settings</a>.</li>
+<li>The settings default for <code>PROCUREMENT_DATABASE_URL</code> embeds dev credentials (<a href="07-gap-register.html#S-5">S-5</a>); always set it from env. Compose builds it from <code>POSTGRES_*</code>.</li>
+<li>Production: keep the same env names but feed them from a secrets manager (Docker secrets, Vault, cloud KMS-backed store); rotate provider keys and Langfuse keys on any suspicion of exposure.</li>
+</ul>
+
+<h2 id="logs">Logs &amp; tracing</h2>
+<ul>
+<li>All services log JSON to stdout: <code>make logs</code> or <code>docker compose logs -f api worker</code>.</li>
+<li>Correlate with the app_tid: the UI shows it on errors; <code>grep &lt;app_tid&gt;</code> finds request, job and KPI lines; Postgres shows it in <code>pg_stat_activity</code> via the SQL comment; Langfuse uses it as the trace id.</li>
+<li>Exception tracebacks include absolute file paths (seen locally) (<a href="07-gap-register.html#S-7">S-7</a>). Never log tokens, keys or datasheet content at INFO.</li>
+</ul>
+
+<h2 id="recovery">Recovery</h2>
+<div class="table-wrap"><table>
+<tr><th>Situation</th><th>What happens automatically</th><th>What to do</th></tr>
+<tr><td>Worker killed mid-job</td><td>After <code>stale_after_s</code> the job is reclaimed (attempt 2) or given up with "processing stopped unexpectedly…"</td><td>Retry the failed document</td></tr>
+<tr><td>Bad worker image deployed</td><td>Documents fail permanently (final error)</td><td>Fix image, then <code>POST /api/documents/{id}/retry</code> for each failed document</td></tr>
+<tr><td>Crash during upload</td><td>Possibly a <code>queued</code> document with no job (<a href="07-gap-register.html#C-2">C-2</a>)</td><td>Delete and re-upload (retry refuses non-failed)</td></tr>
+<tr><td>Blob volume lost</td><td><code>/file</code> returns 404 "the stored file is missing"; region questions 404</td><td>Restore volume from backup or delete and re-upload</td></tr>
+<tr><td>DB restore</td><td>—</td><td>Restore <code>pgdata</code> and <code>blobs</code> from the same point in time; no documented procedure yet (<a href="07-gap-register.html#M-5">M-5</a>)</td></tr>
+</table></div>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>

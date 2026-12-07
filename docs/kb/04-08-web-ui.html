@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.8 · Web UI — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Features › 4.8</div>
+<h1>4.8 · Web UI (library, assistant, viewer)</h1>
+<p class="lede">A React 19 + Vite + TypeScript single page in <code>frontend/</code>, served by nginx, which also proxies <code>/api</code>. Three feature folders — <code>library</code>, <code>assistant</code>, <code>viewer</code> — never import each other; they talk through a typed event bus in <code>src/shared/events.tsx</code>. Every request goes through <code>apiFetch</code>, which adds the app_tid headers. Answers and PDF text are always rendered as text.</p>
+<div class="toc"></div>
+
+<h2 id="design">Overall design</h2>
+<figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant L as LibraryPanel
+  participant B as EventBus
+  participant C as ChatPanel
+  participant V as PdfViewer
+  participant API as /api (nginx to FastAPI)
+  L->>API: apiFetch GET /documents (every 1.5 s while something is processing)
+  L->>B: emit documents:selected {documents}
+  B-->>C: documents:selected (replayed to late subscribers)
+  C->>API: apiFetch POST /chat (SSE, parsed by readSse)
+  API-->>C: step, token, final
+  C->>B: emit citation:open {documentId, page, bboxes, source} on click
+  B-->>V: citation:open
+  V->>API: GET /documents/{id}/file (react-pdf)
+  V->>V: HighlightOverlay draws the boxes
+  V->>B: emit region:selected (diagram mode)
+  B-->>C: region:selected, sent with the next question
+</pre>
+<figcaption>Figure 4.8a — How the three panels cooperate without importing each other.</figcaption>
+</figure>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart TB
+  APP["App.tsx (shell only)<br/>EventBusProvider + HealthBadge"]
+  subgraph lib["features/library"]
+    LP["LibraryPanel"] --- UD["UploadDropzone"]
+    LP --- DA["DocumentActions"]
+    LP --- IT["IngestionTimeline + stages.ts"]
+    LP --- UDoc["useDocuments (polling)"]
+  end
+  subgraph asst["features/assistant"]
+    CP["ChatPanel"] --- UC["useChat + chatState (reducer)"]
+    CP --- AV["AnswerView + CitationChip"]
+  end
+  subgraph view["features/viewer"]
+    PV["PdfViewer"] --- PP["PdfPage (react-pdf)"]
+    PV --- HO["HighlightOverlay"]
+    PV --- RS["RegionSelector + geometry.ts"]
+    PV --- RAC["RegionAnswerCard"]
+  end
+  subgraph shared["shared"]
+    EV["events.tsx (typed bus)"]
+    API["api.ts apiFetch"]
+    SSE["sse.ts readSse"]
+    CFG["config.ts"]
+    UI["ui/ Badge, Button, ErrorText"]
+  end
+  APP --> lib
+  APP --> asst
+  APP --> view
+  lib --> shared
+  asst --> shared
+  view --> shared
+</pre>
+<figcaption>Figure 4.8b — Components. <code>src/architecture.test.ts</code> enforces the boundaries.</figcaption>
+</figure>
+
+<h2 id="data-model">Data model</h2>
+<p>No browser storage of documents or answers: chat history is React state only and is lost on reload.</p>
+<div class="table-wrap"><table>
+<tr><th>Bus event</th><th>Payload</th><th>Kind</th></tr>
+<tr><td><code>citation:open</code></td><td><code>{documentId, page, bboxes, source}</code></td><td>Action</td></tr>
+<tr><td><code>document:open</code></td><td><code>{documentId, title?}</code></td><td>Action</td></tr>
+<tr><td><code>documents:selected</code></td><td><code>{documents: [{id, title}]}</code></td><td>State (replayed to late subscribers)</td></tr>
+<tr><td><code>document:deleted</code></td><td><code>{documentId}</code></td><td>Action</td></tr>
+<tr><td><code>diagram:mode</code></td><td><code>{enabled}</code></td><td>State (replayed)</td></tr>
+<tr><td><code>region:selected</code></td><td><code>{region | null}</code></td><td>State (replayed)</td></tr>
+</table></div>
+<p><strong>Build-time settings</strong> (<code>frontend/.env</code>, public <code>VITE_*</code> only, read only in <code>config.ts</code>): <code>VITE_APP_TITLE</code>, <code>VITE_API_BASE_URL</code> (default <code>/api</code>), <code>VITE_POLL_INTERVAL_MS</code> (default 1500). Dev proxy target: <code>DEV_API_PROXY_TARGET</code> (default <code>http://localhost:8000</code>) in <code>vite.config.ts</code>.</p>
+
+<h2 id="implementation">Implementation pattern &amp; details</h2>
+<ol class="steps">
+<li><strong>apiFetch</strong> (<code>shared/api.ts</code>): new app_tid per user action (or passed in to group calls), sets <code>X-App-Tid</code> and a W3C <code>traceparent</code>; non-2xx becomes <code>ApiError</code>; <code>describeError</code> shows the message plus the app_tid so a user can quote it.</li>
+<li><strong>SSE</strong> (<code>shared/sse.ts</code>): <code>EventSource</code> cannot POST, so the response body is parsed by hand (<code>readSse</code>).</li>
+<li><strong>Chat state</strong> (<code>chatState.ts</code>): reducer; <code>token</code> appends to <code>draft</code>, <code>final</code> replaces <code>draft</code> with the gated text; <code>error</code> or a stream that closes without <code>final</code> sets an error but keeps the draft (<a href="07-gap-register.html#C-8">C-8</a>).</li>
+<li><strong>Library</strong>: <code>useDocuments</code> reads the list on mount and every <code>pollIntervalMs</code> while needed; <code>stages.ts</code> maps <code>stage</code>/<code>progress</code> to the timeline; actions: retry (failed only) and delete.</li>
+<li><strong>Viewer</strong>: react-pdf with the pdf.js worker from <code>pdfjs-dist</code> (<code>GlobalWorkerOptions.workerSrc = new URL(…, import.meta.url)</code>); nginx serves <code>.mjs</code> as JavaScript so the worker loads (fixed in commit <code>d8c2572</code>). <code>geometry.ts</code> converts normalized boxes to pixels; <code>RegionSelector</code> draws and snaps to figure elements from <code>/elements</code>.</li>
+<li><strong>Safety</strong>: <code>architecture.test.ts</code> fails the build on cross-feature imports, direct <code>fetch(</code> outside <code>shared/api.ts</code>, <code>import.meta.env</code> outside <code>config.ts</code>, and any <code>dangerouslySetInnerHTML</code>.</li>
+</ol>
+
+<h2 id="testing">Testing</h2>
+<div class="table-wrap"><table>
+<tr><th>Test file</th><th>Covers</th></tr>
+<tr><td><code>src/architecture.test.ts</code></td><td>Boundary rules above</td></tr>
+<tr><td><code>src/App.test.tsx</code></td><td>Shell renders, health badge</td></tr>
+<tr><td><code>shared/api.test.ts</code>, <code>events.test.tsx</code>, <code>sse.test.ts</code></td><td>Headers, bus replay, SSE parsing (split chunks)</td></tr>
+<tr><td><code>assistant/chatState.test.ts</code>, <code>ChatPanel.test.tsx</code></td><td>Reducer, streaming, citations, errors</td></tr>
+<tr><td><code>library/LibraryPanel.test.tsx</code>, <code>stages.test.ts</code></td><td>Upload, polling, retry/delete, timeline</td></tr>
+<tr><td><code>viewer/PdfViewer.test.tsx</code>, <code>geometry.test.ts</code></td><td>Highlight, region selection, coordinates</td></tr>
+</table></div>
+<p><strong>Result:</strong> <code>make ai-test</code> ran typecheck and vitest — 11 files, 120 tests passed <span class="tag verified">2026-12-06</span>. <strong>Not run:</strong> a real browser against the full stack. <strong>Recommended:</strong> one Playwright smoke (upload synthetic PDF → ready → ask → click citation) once a model is available in CI.</p>
+
+<h2 id="local">How to test it locally</h2>
+<ol class="steps">
+<li><code>npm --prefix frontend ci</code> (once), API on port 8000 (<code>make dev-api</code>), then <code>make dev-web</code> → open the Vite URL; <code>/api</code> is proxied.</li>
+<li>Or the built image: <code>make up</code> → <code>http://127.0.0.1:8080</code> (bound to localhost only).</li>
+<li>Check: header health badge is green; drop <code>samples/</code> synthetic PDF → timeline appears; with a broken model, asking shows the error with an app_tid you can grep in the API log.</li>
+<li>Unit tests only: <code>npm --prefix frontend test</code> (or via <code>make ai-test</code>).</li>
+</ol>
+
+<h2 id="deployment">Deployment</h2>
+<ul>
+<li><strong>Image:</strong> <code>frontend/Dockerfile</code> builds with <code>node:22-alpine</code>, serves with <code>nginx:1.27-alpine</code>. <code>VITE_*</code> values are baked in at build time — never put a secret there.</li>
+<li><strong>nginx</strong> (<code>frontend/nginx.conf</code>): <code>client_max_body_size 100m</code> (keep in sync with <code>PROCUREMENT_MAX_UPLOAD_MB</code>), <code>/api/</code> → <code>http://api:8000</code> with <code>proxy_buffering off</code> and <code>proxy_read_timeout 300s</code>, SPA fallback. Published on <code>127.0.0.1:${WEB_PORT:-8080}</code>.</li>
+<li><strong>Missing hardening</strong> <span class="tag read">from code reading</span>: no <code>Content-Security-Policy</code>, <code>X-Frame-Options</code>/<code>frame-ancestors</code>, <code>Referrer-Policy</code> or HSTS; no TLS termination (fine on localhost, required before exposing it) (<a href="07-gap-register.html#S-8">S-8</a>).</li>
+</ul>
+
+<h2 id="gaps">Gaps</h2>
+<div class="table-wrap"><table>
+<tr><th>Severity</th><th>Gap</th><th>Impact</th></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-1">S-1</a> No login</td><td>Anyone who reaches port 8080 has full access</td></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-8">S-8</a> No security headers or TLS in nginx</td><td>Clickjacking and weaker XSS defence once exposed</td></tr>
+<tr><td><span class="badge cor">Correctness</span></td><td><a href="07-gap-register.html#C-8">C-8</a> Ungated draft kept on error</td><td>User may read uncited values</td></tr>
+<tr><td><span class="badge sca">Scalability</span></td><td><a href="07-gap-register.html#P-2">P-2</a> Polls the full document list</td><td>Load grows with library size × open tabs</td></tr>
+<tr><td><span class="badge mai">Maintainability</span></td><td><a href="07-gap-register.html#M-4">M-4</a> No browser end-to-end test</td><td>Regressions like the pdf.js MIME bug reach users</td></tr>
+</table></div>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>

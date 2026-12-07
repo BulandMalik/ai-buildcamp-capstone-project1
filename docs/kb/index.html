@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Index — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Index</div>
+<h1>procurement-app knowledge base</h1>
+<p class="lede">A self-hosted app for hardware procurement teams. Users upload electronics datasheet PDFs and ask questions. Answers cite the exact page and highlight the source box. Diagram mode asks a vision model about a region the user selects. It is a Python 3.12 FastAPI modular monolith (hexagonal, three bounded contexts) with Postgres + pgvector, Docling, a LangGraph agent and a React UI. It is built through an AI-native pipeline of five sub-agents with human gates.</p>
+<div class="toc"></div>
+
+<h2 id="summary">Summary</h2>
+<ul>
+<li><strong>Flow:</strong> upload → isolated Docling parse → clean elements → chunk → embed → pgvector + full-text → hybrid search (RRF) → agent with tools → citation gate → SSE to the UI → click a citation to open the page with highlighted boxes.</li>
+<li><strong>Boundaries:</strong> <code>library</code> (documents, parsing, indexing, search) is upstream. <code>qa</code> (assistant) and <code>diagram</code> (region questions) call it only through their own ports, which <code>bootstrap</code> wires. Architecture tests enforce this.</li>
+<li><strong>Health (2026-12-06):</strong> 700 backend tests, 41 integration tests and 120 frontend tests pass, with 91 % coverage. The security gate is <strong>red</strong> (semgrep: 5 mutable action tags). There is no authentication: v1 is single-user and localhost-only.</li>
+<li><strong>Not verified here:</strong> real Docling parsing, real model answers, evals and Langfuse. No model and no Docling install were available.</li>
+</ul>
+
+<h2 id="sections">Sections</h2>
+<div class="cards">
+<a class="card" href="00-ai-native-workflow.html"><strong>0 · AI-native development</strong><br><span class="muted">Five sub-agents, the <code>/ship-feature</code> skill, handoff files, gates and the harness that keeps them honest.</span></a>
+<a class="card" href="01-big-picture.html"><strong>1 · Big picture</strong><br><span class="muted">What it does, who uses it, context diagram, inputs, key numbers.</span></a>
+<a class="card" href="02-architecture.html"><strong>2 · Architecture &amp; libraries</strong><br><span class="muted">Stack, every library and how it is used, modules, stores, config, topology.</span></a>
+<a class="card" href="03-design-patterns.html"><strong>3 · Design &amp; patterns</strong><br><span class="muted">Hexagon layers, request and job flow, transactions, retries, errors, logging.</span></a>
+<a class="card" href="04-01-document-upload.html"><strong>4 · Features (9 pages)</strong><br><span class="muted">Upload → parsing → indexing → lifecycle → search → chat → diagram → UI → observability.</span></a>
+<a class="card" href="05-playbook.html"><strong>5 · Playbook</strong><br><span class="muted">Add a hexagonal slice: where it goes, exemplars, checklist, template, traps.</span></a>
+<a class="card" href="06-build-test-run-deploy.html"><strong>6 · Build, test, run, deploy</strong><br><span class="muted">Verified results, local loop, troubleshooting, deploy, secrets, recovery.</span></a>
+<a class="card" href="07-gap-register.html"><strong>7 · Gap register</strong><br><span class="muted">28 gaps ranked security → maintainability, with a fix-first list.</span></a>
+<a class="card" href="08-reference.html"><strong>8 · Reference</strong><br><span class="muted">Routes, errors, settings, env vars, stores, KPIs, glossary, sources.</span></a>
+</div>
+
+<h2 id="features">Feature pages (data-flow order)</h2>
+<div class="table-wrap"><table>
+<tr><th>Page</th><th>Entry point</th><th>Stores</th><th>Group</th></tr>
+<tr><td><a href="04-01-document-upload.html">4.1 Document upload</a></td><td><code>POST /api/documents</code></td><td>blob, documents, jobs</td><td rowspan="4">Ingestion (library)</td></tr>
+<tr><td><a href="04-02-parsing-elements.html">4.2 Parsing &amp; elements</a></td><td>worker job; <code>GET …/elements</code></td><td>elements, documents</td></tr>
+<tr><td><a href="04-03-chunk-embed-index.html">4.3 Chunk, embed &amp; index</a></td><td>worker job</td><td>chunks, chunk_vectors</td></tr>
+<tr><td><a href="04-04-document-lifecycle.html">4.4 Lifecycle, retry &amp; delete</a></td><td><code>GET/DELETE …</code>, <code>POST …/retry</code></td><td>documents, jobs, blob</td></tr>
+<tr><td><a href="04-05-hybrid-search.html">4.5 Hybrid search</a></td><td>published <code>SearchPassages</code></td><td>chunk_vectors, chunks</td><td rowspan="3">Answering (qa, diagram)</td></tr>
+<tr><td><a href="04-06-assistant-chat.html">4.6 Assistant chat &amp; citation gate</a></td><td><code>POST /api/chat</code> (SSE)</td><td>— (stateless)</td></tr>
+<tr><td><a href="04-07-diagram-mode.html">4.7 Diagram mode</a></td><td><code>POST …/regions/ask</code></td><td>blob (read)</td></tr>
+<tr><td><a href="04-08-web-ui.html">4.8 Web UI</a></td><td>browser</td><td>— (React state)</td><td rowspan="2">Cross-cutting</td></tr>
+<tr><td><a href="04-09-observability-evals.html">4.9 Observability &amp; evals</a></td><td>middleware, <code>make eval</code></td><td>logs, Langfuse</td></tr>
+</table></div>
+<p class="small muted">Grouping: features follow the data path one document takes (ingestion, then answering). UI and observability touch every step, so they come last.</p>
+
+<h2 id="quick-reference">Quick reference</h2>
+<div class="table-wrap"><table>
+<tr><th>What</th><th>Value</th></tr>
+<tr><td>First-time setup</td><td><code>make setup</code> (undo: <code>make unsetup</code>)</td></tr>
+<tr><td>All checks</td><td><code>make ai-test</code> · <code>make ai-security</code> · <code>make test-integration</code></td></tr>
+<tr><td>Run (Docker)</td><td><code>make up</code> → <code>http://127.0.0.1:8080</code>; with Langfuse: <code>make up-all</code></td></tr>
+<tr><td>Run (dev)</td><td><code>make dev-db</code>, <code>make dev-api</code> (:8000), <code>make dev-web</code></td></tr>
+<tr><td>Ship a feature</td><td><code>/ship-feature &lt;description&gt;</code> → <code>.ai/runs/&lt;YYYYMMDD-feature&gt;/</code></td></tr>
+<tr><td>Code layout</td><td><code>backend/src/procurement_app/{shared,library,qa,diagram,bootstrap,evaluation}</code>, <code>frontend/src/features/{library,assistant,viewer}</code>, <code>db/migrations/</code></td></tr>
+<tr><td>Composition root</td><td><code>bootstrap/container.py</code>, <code>bootstrap/main.py</code>, <code>bootstrap/worker.py</code></td></tr>
+<tr><td>Config</td><td><code>PROCUREMENT_*</code> in <code>bootstrap/settings.py</code>; examples in <code>*/.env.example</code></td></tr>
+<tr><td>Find a request</td><td>app_tid from the UI error → <code>grep</code> logs / Langfuse trace id</td></tr>
+<tr><td>Synthetic test PDF</td><td><code>docs/kb/samples/make_sample_datasheet.py</code>, smoke: <code>docs/kb/samples/smoke.sh</code></td></tr>
+</table></div>
+
+<h2 id="i-want-to">I want to…</h2>
+<div class="table-wrap"><table>
+<tr><th>I want to…</th><th>Go to</th></tr>
+<tr><td>understand how AI agents build features here</td><td><a href="00-ai-native-workflow.html#pipeline">0 · Pipeline</a></td></tr>
+<tr><td>see what a library is used for and its version</td><td><a href="02-architecture.html#libraries">2 · Libraries</a></td></tr>
+<tr><td>add an endpoint, port or tool</td><td><a href="05-playbook.html#checklist">5 · Checklist</a> and <a href="05-playbook.html#template">template</a></td></tr>
+<tr><td>run it locally without a model</td><td><a href="06-build-test-run-deploy.html#local-loop">6 · Local loop</a></td></tr>
+<tr><td>find out why a document failed</td><td><a href="06-build-test-run-deploy.html#troubleshooting">6 · Troubleshooting</a>, <a href="08-reference.html#errors-documents">8 · Document errors</a></td></tr>
+<tr><td>change chunking or retrieval</td><td><a href="04-03-chunk-embed-index.html#implementation">4.3</a>, <a href="04-05-hybrid-search.html#implementation">4.5</a></td></tr>
+<tr><td>change what the assistant may answer</td><td><a href="04-06-assistant-chat.html#implementation">4.6 · Gate and scope</a> (never weaken them to pass an eval)</td></tr>
+<tr><td>switch model provider</td><td><a href="08-reference.html#settings">8 · Settings</a> (<code>LLM_PROVIDER</code>, <code>EMBEDDING_PROVIDER</code>, <code>ALLOW_EXTERNAL_MODELS</code>)</td></tr>
+<tr><td>add a KPI</td><td><a href="04-09-observability-evals.html#implementation">4.9</a>, <a href="08-reference.html#kpis">8 · KPIs</a></td></tr>
+<tr><td>know what to fix first</td><td><a href="07-gap-register.html#fix-first">7 · Fix first</a></td></tr>
+</table></div>
+
+<h2 id="status">KB status</h2>
+<dl class="kv">
+<dt>Commit</dt><dd><code>2846145</code> (merge of the phase 3–5 and pdf-worker branches)</dd>
+<dt>Date</dt><dd>2026-12-06</dd>
+<dt>Verified locally</dt><dd><code>make ai-test</code> (pass), integration tests on pgvector (41 pass, 1 skip), <code>make ai-security</code> (fails on semgrep), API smoke with a synthetic PDF (upload, duplicate, rejection, retry 409, region 409, cross-site 403, chat error event), a worker run without Docling (C-1 and M-3 confirmed), retry and cascade delete. All Mermaid diagrams were parsed in a browser.</dd>
+<dt>From code reading</dt><dd>Docling parsing results, chunk contents, real search ranking, real agent answers, Langfuse, evals, GPU, and the production compose stack.</dd>
+<dt>Top security items</dt><dd><a href="07-gap-register.html#S-1">S-1</a> no authentication or tenant isolation · <a href="07-gap-register.html#S-2">S-2</a> red security gate and unpinned supply chain · <a href="07-gap-register.html#S-3">S-3</a> forged assistant history · <a href="07-gap-register.html#S-4">S-4</a> NDA datasheet text sent to cloud models and traces · <a href="07-gap-register.html#S-6">S-6</a> no rate limits or cost caps</dd>
+<dt>Maintenance</dt><dd>Plan and open questions: <code>docs/kb/PLAN.md</code>. When code changes, update the matching feature page, its gap rows and this status block.</dd>
+</dl>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>

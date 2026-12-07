@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>8 · Reference — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Build &amp; operate › 8</div>
+<h1>8 · Reference</h1>
+<p class="lede">Lookup tables taken from source at commit <code>2846145</code> (2026-12-06): HTTP routes, every error and user-facing message, every <code>PROCUREMENT_*</code> setting, other environment variables, data stores, the KPI catalog, a glossary and sources. Secret values are never shown — only key names.</p>
+<div class="toc"></div>
+
+<h2 id="routes">HTTP routes</h2>
+<p>All under <code>/api</code> (nginx proxies <code>/api/</code> to the API). Cross-site unsafe requests get 403; unknown <code>Host</code> gets 400.</p>
+<div class="table-wrap"><table>
+<tr><th>Method &amp; path</th><th>Context / handler</th><th>Success</th><th>Errors</th><th>Page</th></tr>
+<tr><td><code>GET /api/health</code></td><td>bootstrap <code>http.py</code></td><td>200 <code>{status, version}</code></td><td>—</td><td><a href="06-build-test-run-deploy.html#local-loop">6</a></td></tr>
+<tr><td><code>POST /api/documents</code> (multipart <code>file</code>)</td><td>library <code>UploadDocument</code></td><td>202 new, 200 duplicate</td><td>400 rejected PDF, 413 too large, 422 missing file</td><td><a href="04-01-document-upload.html">4.1</a></td></tr>
+<tr><td><code>GET /api/documents</code></td><td>library <code>ListDocuments</code></td><td>200 list of <code>DocumentOut</code></td><td>—</td><td><a href="04-04-document-lifecycle.html">4.4</a></td></tr>
+<tr><td><code>GET /api/documents/{id}</code></td><td>library <code>GetDocument</code></td><td>200 <code>DocumentOut</code></td><td>404, 422 bad UUID</td><td><a href="04-04-document-lifecycle.html">4.4</a></td></tr>
+<tr><td><code>GET /api/documents/{id}/elements?page=&amp;kind=</code></td><td>library <code>ListElements</code></td><td>200 list of elements</td><td>404, 422 unknown kind / page &lt; 1</td><td><a href="04-02-parsing-elements.html">4.2</a></td></tr>
+<tr><td><code>GET /api/documents/{id}/file</code></td><td>library <code>GetDocumentFile</code></td><td>200 <code>application/pdf</code> inline</td><td>404 not found / stored file missing</td><td><a href="04-04-document-lifecycle.html">4.4</a></td></tr>
+<tr><td><code>POST /api/documents/{id}/retry</code></td><td>library <code>RetryDocument</code></td><td>202 <code>DocumentOut</code> (queued)</td><td>404, 409 not failed</td><td><a href="04-04-document-lifecycle.html">4.4</a></td></tr>
+<tr><td><code>DELETE /api/documents/{id}</code></td><td>library <code>DeleteDocument</code></td><td>204</td><td>404</td><td><a href="04-04-document-lifecycle.html">4.4</a></td></tr>
+<tr><td><code>POST /api/documents/{id}/regions/ask</code></td><td>diagram <code>AskAboutRegion</code></td><td>200 answer + crop</td><td>404, 409 not ready, 422 invalid region/page, 503 vision failure</td><td><a href="04-07-diagram-mode.html">4.7</a></td></tr>
+<tr><td><code>POST /api/chat</code></td><td>qa assistant</td><td>200 <code>text/event-stream</code>: step, token, final</td><td>422 validation; provider failure = <code>event: error</code></td><td><a href="04-06-assistant-chat.html">4.6</a></td></tr>
+</table></div>
+
+<h2 id="errors">Errors and messages</h2>
+<h3 id="errors-http">HTTP error bodies</h3>
+<div class="table-wrap"><table>
+<tr><th>Status</th><th><code>detail</code> text</th><th>Raised from</th></tr>
+<tr><td>400</td><td>"the file is empty" · "the file is not a PDF (missing %PDF- header)" · "the PDF is encrypted; upload an unprotected copy" · "the PDF has no pages" · "the PDF is damaged or not a valid PDF file" · too-many-pages text</td><td><code>UploadRejectedError</code> subclasses (<code>library/domain/upload.py</code>, <code>pdfium/inspector.py</code>, <code>documents.py</code>)</td></tr>
+<tr><td>400</td><td>"Invalid host header" (Starlette)</td><td><code>TrustedHostMiddleware</code></td></tr>
+<tr><td>403</td><td>"requests from other websites are not allowed"</td><td>cross-site middleware (<code>bootstrap/http.py</code>)</td></tr>
+<tr><td>404</td><td>"document not found" · "the stored file is missing"</td><td>library and diagram routers</td></tr>
+<tr><td>409</td><td>"only a failed document can be retried; this one is &lt;status&gt;" · "document is not ready yet"</td><td><code>DocumentNotRetryableError</code> · <code>DocumentNotReadyError</code></td></tr>
+<tr><td>413</td><td>"file is larger than the N MB limit"</td><td><code>FileTooLargeError</code></td></tr>
+<tr><td>422</td><td>Pydantic validation list · "kind must be one of: …" · "page N is outside 1..M"</td><td>FastAPI · elements route · <code>PageOutOfRangeError</code></td></tr>
+<tr><td>503</td><td>"The vision model could not answer right now. The model provider may be unavailable or rate limited; try again in a moment."</td><td><code>VisionModelError</code></td></tr>
+<tr><td>SSE <code>error</code></td><td>"The assistant could not answer right now. The model provider may be unavailable or rate limited; try again in a moment."</td><td>any exception in the chat stream</td></tr>
+</table></div>
+<h3 id="errors-documents">Document <code>error</code> texts (fixed, user-safe)</h3>
+<div class="table-wrap"><table>
+<tr><th>Text</th><th>Cause</th></tr>
+<tr><td>the PDF could not be parsed</td><td><code>ParseFailedError</code> (final)</td></tr>
+<tr><td>parsing took longer than N minute(s) and was stopped</td><td><code>ParseTimeoutError</code> (final)</td></tr>
+<tr><td>processing failed because storage or the database was unavailable</td><td>any <code>OSError</code></td></tr>
+<tr><td>the document changed while it was being processed</td><td><code>IllegalTransitionError</code></td></tr>
+<tr><td>processing failed because of an internal error</td><td>anything else (e.g. <code>EmbeddingError</code>)</td></tr>
+<tr><td>processing stopped unexpectedly on every attempt; the file was not processed</td><td>abandoned job with no attempts left (<code>WORKER_STOPPED</code>)</td></tr>
+</table></div>
+<h3 id="errors-classes">Exception classes</h3>
+<div class="table-wrap"><table>
+<tr><th>Class (base)</th><th>Module</th><th>Meaning / handling</th></tr>
+<tr><td><code>DocumentNotFoundError</code> (LookupError)</td><td><code>shared/kernel.py</code></td><td>404</td></tr>
+<tr><td><code>DocumentNotReadyError</code> (RuntimeError)</td><td><code>shared/kernel.py</code></td><td>409; region tool returns a note</td></tr>
+<tr><td><code>PageOutOfRangeError</code> (ValueError)</td><td><code>shared/kernel.py</code></td><td>422</td></tr>
+<tr><td><code>InvalidBBoxError</code> (ValueError)</td><td><code>shared/kernel.py</code></td><td>422 via Pydantic</td></tr>
+<tr><td><code>UnknownLabelError</code> (ValueError)</td><td><code>shared/telemetry.py</code></td><td>Programming error: KPI label not in catalog</td></tr>
+<tr><td><code>UploadRejectedError</code> → <code>NotAPdfError</code>, <code>FileTooLargeError</code>, <code>EncryptedPdfError</code>, <code>TooManyPagesError</code>, <code>CorruptPdfError</code></td><td><code>library/domain/upload.py</code></td><td>400 / 413</td></tr>
+<tr><td><code>IllegalTransitionError</code></td><td><code>library/domain/models.py</code></td><td>Status change not allowed; job fails with "changed while processed"</td></tr>
+<tr><td><code>InvalidElementDataError</code> (ValueError)</td><td><code>library/domain/element_json.py</code></td><td>Stored/parsed element JSON invalid</td></tr>
+<tr><td><code>ParseTimeoutError</code>, <code>ParseFailedError</code>, <code>DocumentGoneError</code>, <code>DuplicateDocumentError</code></td><td><code>library/application/ports.py</code></td><td>Final parse errors; deleted while processing (cancelled); SHA-256 race on upload</td></tr>
+<tr><td><code>DocumentNotRetryableError</code></td><td><code>library/application/documents.py</code></td><td>409</td></tr>
+<tr><td><code>InvalidParseResultError</code> (ValueError)</td><td><code>docling/codec.py</code></td><td>Child result too big/invalid → <code>ParseFailedError</code></td></tr>
+<tr><td><code>UnsupportedOcrEngineError</code> (ValueError)</td><td><code>docling/options.py</code></td><td>Startup failure</td></tr>
+<tr><td><code>InvalidBlobKeyError</code> (ValueError)</td><td><code>local/blob_store.py</code></td><td>Path traversal guard</td></tr>
+<tr><td><code>EmbeddingError</code> (RuntimeError)</td><td><code>openai_compat/embedder.py</code></td><td>Provider failure; message has provider + class only</td></tr>
+<tr><td><code>VisionModelError</code> (RuntimeError)</td><td><code>diagram/application/ports.py</code></td><td>503</td></tr>
+<tr><td><code>UnsupportedVectorStoreError</code> (ValueError)</td><td><code>bootstrap/container.py</code></td><td>Startup failure unless pgvector + 1024</td></tr>
+</table></div>
+
+<h2 id="settings">Settings (<code>PROCUREMENT_*</code>)</h2>
+<p>Defined in <code>backend/src/procurement_app/bootstrap/settings.py</code> (pydantic-settings, prefix <code>PROCUREMENT_</code>, also reads <code>backend/.env</code>). Document every new one in <code>backend/.env.example</code>. Validators: cloud provider needs <code>ALLOW_EXTERNAL_MODELS</code> and its endpoint/key; pgvector dim ≤ HNSW max; overlap &lt; half of max chars; candidates ≥ top-k; Langfuse enabled needs both keys.</p>
+<div class="table-wrap"><table>
+<tr><th>Variable</th><th>Type</th><th>Default</th><th>Purpose</th></tr>
+<tr><td><code>PROCUREMENT_DATABASE_URL</code></td><td><code>PostgresDsn</code></td><td><em>(masked)</em></td><td>Postgres DSN (psycopg). <strong>Set from env</strong>; the code default embeds dev credentials — value not reproduced here (S-5)</td></tr>
+<tr><td><code>PROCUREMENT_BLOB_DIR</code></td><td><code>Path</code></td><td><code>Path(&quot;./data/blobs&quot;)</code></td><td>Where uploaded PDFs are stored (<code>/data/blobs</code> in compose)</td></tr>
+<tr><td><code>PROCUREMENT_MIGRATIONS_DIR</code></td><td><code>Path</code></td><td><code>Path(&quot;../db/migrations&quot;)</code></td><td>SQL migrations applied at startup</td></tr>
+<tr><td><code>PROCUREMENT_LLM_PROVIDER</code></td><td><code>ModelProvider</code></td><td><code>ModelProvider.AZURE_OPENAI</code></td><td>azure_openai | openai | ollama — chat, vision and (planned) figure enrichment</td></tr>
+<tr><td><code>PROCUREMENT_EMBEDDING_PROVIDER</code></td><td><code>ModelProvider</code></td><td><code>ModelProvider.AZURE_OPENAI</code></td><td>azure_openai | openai | ollama — embeddings</td></tr>
+<tr><td><code>PROCUREMENT_ALLOW_EXTERNAL_MODELS</code></td><td><code>bool</code></td><td><code>False</code></td><td>Consent flag; cloud providers are refused unless true</td></tr>
+<tr><td><code>PROCUREMENT_AZURE_OPENAI_ENDPOINT</code></td><td><code>str | None</code></td><td><code>None</code></td><td>Azure resource URL; the adapter calls <code>{endpoint}/openai/v1/</code></td></tr>
+<tr><td><code>PROCUREMENT_AZURE_OPENAI_API_KEY</code></td><td><code>SecretStr | None</code></td><td><em>none (secret)</em></td><td>Secret</td></tr>
+<tr><td><code>PROCUREMENT_OPENAI_API_KEY</code></td><td><code>SecretStr | None</code></td><td><em>none (secret)</em></td><td>Secret</td></tr>
+<tr><td><code>PROCUREMENT_OPENAI_BASE_URL</code></td><td><code>str</code></td><td><code>&quot;https://api.openai.com/v1&quot;</code></td><td>OpenAI or any OpenAI-compatible server</td></tr>
+<tr><td><code>PROCUREMENT_OLLAMA_BASE_URL</code></td><td><code>str</code></td><td><code>&quot;http://localhost:11434&quot;</code></td><td>Ollama server; the adapter calls <code>{base}/v1</code></td></tr>
+<tr><td><code>PROCUREMENT_CHAT_MODEL</code></td><td><code>str</code></td><td><code>&quot;chat&quot;</code></td><td>Chat model / Azure deployment name</td></tr>
+<tr><td><code>PROCUREMENT_VISION_MODEL</code></td><td><code>str</code></td><td><code>&quot;chat&quot;</code></td><td>Vision model / deployment (must accept images)</td></tr>
+<tr><td><code>PROCUREMENT_EMBEDDING_MODEL</code></td><td><code>str</code></td><td><code>&quot;embedding&quot;</code></td><td>Embedding model / deployment; stored per vector</td></tr>
+<tr><td><code>PROCUREMENT_EMBEDDING_DIM</code></td><td><code>int</code></td><td><code>1024</code></td><td>Vector size; must be 1024 with pgvector (fixed in migration 0003)</td></tr>
+<tr><td><code>PROCUREMENT_MODEL_TIMEOUT_S</code></td><td><code>float</code></td><td><code>120.0</code></td><td>Per model call timeout</td></tr>
+<tr><td><code>PROCUREMENT_VECTOR_STORE</code></td><td><code>VectorStoreKind</code></td><td><code>VectorStoreKind.PGVECTOR</code></td><td>pgvector (only implemented) | milvus | faiss | qdrant</td></tr>
+<tr><td><code>PROCUREMENT_MILVUS_URI</code></td><td><code>str</code></td><td><code>&quot;http://localhost:19530&quot;</code></td><td>Unused (M-2)</td></tr>
+<tr><td><code>PROCUREMENT_MILVUS_TOKEN</code></td><td><code>SecretStr | None</code></td><td><em>none (secret)</em></td><td>Unused secret (M-2)</td></tr>
+<tr><td><code>PROCUREMENT_MILVUS_COLLECTION</code></td><td><code>str</code></td><td><code>&quot;procurement_chunks&quot;</code></td><td>Unused (M-2)</td></tr>
+<tr><td><code>PROCUREMENT_FAISS_INDEX_DIR</code></td><td><code>Path</code></td><td><code>Path(&quot;./data/faiss&quot;)</code></td><td>Unused (M-2)</td></tr>
+<tr><td><code>PROCUREMENT_RETRIEVAL_TOP_K</code></td><td><code>int</code></td><td><code>8</code></td><td>Ignored — assistants hard-code 8 (C-4)</td></tr>
+<tr><td><code>PROCUREMENT_RETRIEVAL_CANDIDATES</code></td><td><code>int</code></td><td><code>30</code></td><td>Candidates per retriever before RRF</td></tr>
+<tr><td><code>PROCUREMENT_MAX_UPLOAD_MB</code></td><td><code>int</code></td><td><code>100</code></td><td>Upload limit; keep nginx <code>client_max_body_size</code> in sync</td></tr>
+<tr><td><code>PROCUREMENT_MAX_PAGES</code></td><td><code>int</code></td><td><code>1000</code></td><td>Upload rejected above this page count</td></tr>
+<tr><td><code>PROCUREMENT_PARSE_TIMEOUT_S</code></td><td><code>int</code></td><td><code>1200</code></td><td>Docling child is killed after this</td></tr>
+<tr><td><code>PROCUREMENT_WORKER_POLL_INTERVAL_S</code></td><td><code>float</code></td><td><code>2.0</code></td><td>Sleep between empty queue polls</td></tr>
+<tr><td><code>PROCUREMENT_JOB_MAX_ATTEMPTS</code></td><td><code>int</code></td><td><code>2</code></td><td>Attempts per job (final parse errors stop at 1)</td></tr>
+<tr><td><code>PROCUREMENT_JOB_STALE_AFTER_S</code></td><td><code>int | None</code></td><td><code>None</code></td><td>Running job considered abandoned after this (default parse timeout + 300)</td></tr>
+<tr><td><code>PROCUREMENT_OCR_MODE</code></td><td><code>OcrMode</code></td><td><code>OcrMode.AUTO</code></td><td>auto | off | force</td></tr>
+<tr><td><code>PROCUREMENT_OCR_ENGINE</code></td><td><code>OcrEngine</code></td><td><code>OcrEngine.RAPIDOCR</code></td><td>rapidocr | tesseract | off (vision_llm, azure_document_intelligence stop startup)</td></tr>
+<tr><td><code>PROCUREMENT_AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT</code></td><td><code>str | None</code></td><td><code>None</code></td><td>Validated only, no adapter (M-2)</td></tr>
+<tr><td><code>PROCUREMENT_AZURE_DOCUMENT_INTELLIGENCE_KEY</code></td><td><code>SecretStr | None</code></td><td><em>none (secret)</em></td><td>Secret; validated only (M-2)</td></tr>
+<tr><td><code>PROCUREMENT_FORMULA_ENRICHMENT</code></td><td><code>bool</code></td><td><code>False</code></td><td>Docling formula model</td></tr>
+<tr><td><code>PROCUREMENT_FIGURE_ENRICHMENT</code></td><td><code>bool</code></td><td><code>True</code></td><td>Defaults true but not implemented (C-3)</td></tr>
+<tr><td><code>PROCUREMENT_CHUNK_MAX_CHARS</code></td><td><code>int</code></td><td><code>1200</code></td><td>Max chars of <code>embed_text</code> per chunk</td></tr>
+<tr><td><code>PROCUREMENT_CHUNK_OVERLAP_CHARS</code></td><td><code>int</code></td><td><code>200</code></td><td>Sentence overlap; must be &lt; half of max</td></tr>
+<tr><td><code>PROCUREMENT_QA_ENGINE</code></td><td><code>QaEngine</code></td><td><code>QaEngine.AGENT</code></td><td>agent (LangGraph) | workflow (baseline)</td></tr>
+<tr><td><code>PROCUREMENT_AGENT_MAX_TOOL_ROUNDS</code></td><td><code>int</code></td><td><code>4</code></td><td>Tool rounds before finalize</td></tr>
+<tr><td><code>PROCUREMENT_LANGFUSE_ENABLED</code></td><td><code>bool</code></td><td><code>False</code></td><td>Send traces to Langfuse</td></tr>
+<tr><td><code>PROCUREMENT_LANGFUSE_BASE_URL</code></td><td><code>str</code></td><td><code>&quot;http://localhost:3000&quot;</code></td><td>Langfuse server</td></tr>
+<tr><td><code>PROCUREMENT_LANGFUSE_PUBLIC_KEY</code></td><td><code>str | None</code></td><td><code>None</code></td><td>Langfuse project public key</td></tr>
+<tr><td><code>PROCUREMENT_LANGFUSE_SECRET_KEY</code></td><td><code>SecretStr | None</code></td><td><em>none (secret)</em></td><td>Secret</td></tr>
+<tr><td><code>PROCUREMENT_LANGFUSE_ENVIRONMENT</code></td><td><code>str</code></td><td><code>&quot;local&quot;</code></td><td>Environment tag on traces</td></tr>
+<tr><td><code>PROCUREMENT_LOG_LEVEL</code></td><td><code>str</code></td><td><code>&quot;INFO&quot;</code></td><td>DEBUG | INFO | WARNING | ERROR</td></tr>
+<tr><td><code>PROCUREMENT_REGION_RENDER_DPI</code></td><td><code>int</code></td><td><code>220</code></td><td>Region crop resolution</td></tr>
+<tr><td><code>PROCUREMENT_CORS_ORIGINS</code></td><td><code>list[str]</code></td><td><code>[&quot;http://localhost:5173&quot;]</code></td><td>Allowed browser origins (dev server)</td></tr>
+<tr><td><code>PROCUREMENT_ALLOWED_HOSTS</code></td><td><code>list[str]</code></td><td>see code (host names, <code>*.domain</code> allowed)</td><td>Host header allow-list (localhost always allowed)</td></tr>
+</table></div>
+
+<h2 id="env">Other environment variables</h2>
+<div class="table-wrap"><table>
+<tr><th>Variable</th><th>File</th><th>Purpose</th></tr>
+<tr><td><code>POSTGRES_USER</code>, <code>POSTGRES_PASSWORD</code>, <code>POSTGRES_DB</code></td><td>root <code>.env</code></td><td>DB container and the DSN compose builds for API/worker (password is secret)</td></tr>
+<tr><td><code>COMPOSE_FILE</code></td><td>root <code>.env</code></td><td>Which compose files <code>make up</code> uses</td></tr>
+<tr><td><code>WEB_PORT</code></td><td>root <code>.env</code></td><td>Host port of nginx (default 8080, bound to 127.0.0.1)</td></tr>
+<tr><td><code>OLLAMA_IMAGE_TAG</code>, <code>LANGFUSE_IMAGE_TAG</code>, <code>CLICKHOUSE_IMAGE_TAG</code></td><td>root <code>.env</code></td><td>Image tags for add-ons (pin them, S-2)</td></tr>
+<tr><td><code>LANGFUSE_PORT</code></td><td>root <code>.env</code></td><td>Langfuse web port (default 3000, localhost)</td></tr>
+<tr><td><code>LANGFUSE_DB_PASSWORD</code>, <code>LANGFUSE_CLICKHOUSE_PASSWORD</code>, <code>LANGFUSE_REDIS_PASSWORD</code>, <code>LANGFUSE_MINIO_PASSWORD</code>, <code>LANGFUSE_NEXTAUTH_SECRET</code>, <code>LANGFUSE_SALT</code>, <code>LANGFUSE_ENCRYPTION_KEY</code>, <code>LANGFUSE_ADMIN_EMAIL</code>, <code>LANGFUSE_ADMIN_PASSWORD</code>, <code>LANGFUSE_PROJECT_PUBLIC_KEY</code>, <code>LANGFUSE_PROJECT_SECRET_KEY</code></td><td>root <code>.env</code> (generated by <code>make secrets</code>)</td><td>Self-hosted Langfuse stack (all secret except the public key)</td></tr>
+<tr><td><code>VITE_APP_TITLE</code>, <code>VITE_API_BASE_URL</code>, <code>VITE_POLL_INTERVAL_MS</code></td><td><code>frontend/.env</code></td><td>Public build-time UI settings (never secrets)</td></tr>
+<tr><td><code>DEV_API_PROXY_TARGET</code></td><td><code>frontend/.env</code></td><td>Vite dev proxy target for <code>/api</code></td></tr>
+<tr><td><code>DOCLING_ARTIFACTS_PATH</code>, <code>HF_HUB_OFFLINE</code></td><td><code>backend/Dockerfile</code> (worker)</td><td>Docling model files, offline mode; passed to the parser child</td></tr>
+</table></div>
+
+<h2 id="stores">Data stores</h2>
+<div class="table-wrap"><table>
+<tr><th>Store</th><th>Contents</th><th>Owner</th><th>Migration</th></tr>
+<tr><td><code>documents</code></td><td>Registry, status, progress, error, metadata, app_tid</td><td>library</td><td>0001, 0002</td></tr>
+<tr><td><code>jobs</code></td><td>Ingest jobs, attempts, lock time, last error, app_tid</td><td>library</td><td>0001</td></tr>
+<tr><td><code>elements</code></td><td>Parsed layout elements with provenance and table data</td><td>library</td><td>0002</td></tr>
+<tr><td><code>chunks</code></td><td>Chunk text, embed text, provenance, generated <code>tsv</code> (GIN)</td><td>library</td><td>0003</td></tr>
+<tr><td><code>chunk_vectors</code></td><td><code>vector(1024)</code> + model name (HNSW cosine)</td><td>library (VectorIndex)</td><td>0003</td></tr>
+<tr><td><code>schema_migrations</code></td><td>Applied migration files</td><td>bootstrap <code>migrations.py</code></td><td>—</td></tr>
+<tr><td>Blob volume</td><td><code>documents/&lt;id&gt;.pdf</code> under <code>PROCUREMENT_BLOB_DIR</code></td><td>library <code>LocalBlobStore</code></td><td>—</td></tr>
+<tr><td>Langfuse (optional)</td><td>Traces, datasets, eval runs (Postgres, ClickHouse, Redis, MinIO)</td><td>bootstrap / evaluation</td><td>Langfuse's own</td></tr>
+</table></div>
+
+<h2 id="kpis">KPI catalog</h2>
+<p>From <code>shared/kpis.py</code>. Counters with an <code>outcome</code> label also get <code>error_type</code>. Labels are a closed set (no ids or text).</p>
+<div class="table-wrap"><table>
+<tr><th>Name</th><th>Kind</th><th>Unit</th><th>Labels</th><th>Meaning</th></tr>
+<tr><td><code>procurement.http.requests</code></td><td>counter</td><td>1</td><td>method, route, status_class</td><td>API requests</td></tr>
+<tr><td><code>procurement.http.duration</code></td><td>histogram</td><td>s</td><td>method, route</td><td>API request duration</td></tr>
+<tr><td><code>procurement.documents.uploads</code></td><td>counter</td><td>1</td><td>outcome, error_type</td><td>accepted | duplicate | rejected</td></tr>
+<tr><td><code>procurement.documents.retries</code></td><td>counter</td><td>1</td><td>outcome, error_type</td><td>accepted | rejected</td></tr>
+<tr><td><code>procurement.ingestion.stage.runs</code></td><td>counter</td><td>1</td><td>stage, outcome, error_type</td><td>parse/enrich/chunk/embed/index runs</td></tr>
+<tr><td><code>procurement.ingestion.stage.duration</code></td><td>histogram</td><td>s</td><td>stage</td><td>Stage duration</td></tr>
+<tr><td><code>procurement.ingestion.pages</code></td><td>counter</td><td>1</td><td>ocr</td><td>Pages parsed</td></tr>
+<tr><td><code>procurement.ingestion.elements</code></td><td>counter</td><td>1</td><td>kind, source</td><td>Elements stored</td></tr>
+<tr><td><code>procurement.ingestion.figures</code></td><td>counter</td><td>1</td><td>outcome, error_type</td><td>Figures enriched — never recorded (C-3)</td></tr>
+<tr><td><code>procurement.jobs</code></td><td>counter</td><td>1</td><td>kind, outcome, error_type</td><td>success | failure | retried</td></tr>
+<tr><td><code>procurement.model.calls</code></td><td>counter</td><td>1</td><td>provider, role, outcome, error_type</td><td>Model API calls</td></tr>
+<tr><td><code>procurement.model.duration</code></td><td>histogram</td><td>s</td><td>provider, role</td><td>Model call duration</td></tr>
+<tr><td><code>procurement.model.tokens</code></td><td>counter</td><td>{token}</td><td>provider, role, direction</td><td>Tokens in/out</td></tr>
+<tr><td><code>procurement.retrieval.searches</code></td><td>counter</td><td>1</td><td>outcome, error_type</td><td>hit | empty | failure</td></tr>
+<tr><td><code>procurement.retrieval.duration</code></td><td>histogram</td><td>s</td><td>—</td><td>Hybrid search duration</td></tr>
+<tr><td><code>procurement.vector_index.ops</code></td><td>counter</td><td>1</td><td>store, op, outcome, error_type</td><td>Vector store operations</td></tr>
+<tr><td><code>procurement.assistant.questions</code></td><td>counter</td><td>1</td><td>engine, outcome, error_type</td><td>cited | general | library | not_found | refused | failure</td></tr>
+<tr><td><code>procurement.assistant.duration</code></td><td>histogram</td><td>s</td><td>engine</td><td>Question to final answer</td></tr>
+<tr><td><code>procurement.assistant.scope</code></td><td>counter</td><td>1</td><td>topic</td><td>Scope decisions</td></tr>
+<tr><td><code>procurement.assistant.tool_calls</code></td><td>counter</td><td>1</td><td>tool, outcome, error_type</td><td>Agent tool calls</td></tr>
+<tr><td><code>procurement.assistant.citation_gate</code></td><td>counter</td><td>1</td><td>result</td><td>passed | replaced | refused</td></tr>
+<tr><td><code>procurement.diagram.questions</code></td><td>counter</td><td>1</td><td>outcome, error_type</td><td>Diagram-mode questions</td></tr>
+</table></div>
+
+<h2 id="glossary">Glossary</h2>
+<dl class="kv">
+<dt>app_tid</dt><dd>Application transaction id: 32 hex chars (a W3C trace id) bound per HTTP request or job; appears in logs, KPIs, SQL comments, <code>jobs</code> rows and Langfuse.</dd>
+<dt>Bounded context</dt><dd>A top-level package that owns a set of concepts: <code>library</code>, <code>qa</code>, <code>diagram</code>.</dd>
+<dt>BBox</dt><dd>Normalized box <code>[x0, y0, x1, y1]</code> in [0,1] with top-left origin (<code>shared/kernel.py</code>).</dd>
+<dt>Chunk</dt><dd>Indexed unit of text: <code>text</code> (shown and cited) plus <code>embed_text</code> (with a "title | section | label" header).</dd>
+<dt>Citation gate</dt><dd><code>finalize_answer</code>: the rule that every datasheet fact needs a valid <code>[n]</code> marker, else the answer is replaced.</dd>
+<dt>Element</dt><dd>A parsed layout item (heading, text, table, figure…) with provenance boxes.</dd>
+<dt>Fake</dt><dd>In-memory implementation of a port in <code>backend/tests/fakes.py</code>, used by unit tests instead of mocks.</dd>
+<dt>Page furniture</dt><dd>Running headers/footers removed before chunking.</dd>
+<dt>Passage</dt><dd>A search hit handed to the assistant: document, text, provenance, section path, score, source.</dd>
+<dt>Port / adapter</dt><dd>A <code>typing.Protocol</code> an application needs / the module that implements it for one technology.</dd>
+<dt>Provenance</dt><dd>Page number + BBox locating text in the PDF.</dd>
+<dt>Published use case</dt><dd>A library use case other contexts may call (via their own port), listed in <code>library/application/published.py</code>.</dd>
+<dt>RRF</dt><dd>Reciprocal Rank Fusion: <code>Σ 1/(60 + rank)</code> over the vector and keyword rankings.</dd>
+<dt>Run (AI pipeline)</dt><dd>A folder <code>.ai/runs/&lt;id&gt;/</code> with the five handoff files of one feature.</dd>
+<dt>Scope guard</dt><dd>The first graph node: classifies the question into a <code>Topic</code>; out_of_scope is refused.</dd>
+<dt>Source (content)</dt><dd><code>text_layer</code>, <code>ocr</code> or <code>vision_model</code> (approximate).</dd>
+</dl>
+
+<h2 id="sources">Sources</h2>
+<ul>
+<li>Repository at commit <code>2846145</code> (2026-12-06): <code>AGENTS.md</code>, <code>AI-PIPELINE.md</code>, <code>docs/architecture.md</code>, <code>docs/build-plan.md</code>, <code>docs/codebase-guide.md</code>, <code>backend/</code>, <code>frontend/</code>, <code>db/</code>, compose files, <code>.ai/</code>, <code>.github/workflows/ai-gates.yml</code>.</li>
+<li>Locked dependency versions: <code>backend/uv.lock</code>, <code>frontend/package-lock.json</code>.</li>
+<li>Local runs on 2026-12-06: <code>make ai-test</code>, <code>make ai-security</code>, integration tests on <code>pgvector/pgvector:pg17</code>, API + worker smoke with synthetic PDF.</li>
+<li>Primary docs for the libraries (check versions against the lock files): FastAPI, Starlette, Pydantic, psycopg 3, pgvector, PostgreSQL full-text search, Docling, pypdfium2, OpenAI Python SDK, LangGraph, LangChain, Langfuse, React, react-pdf / pdf.js, Vite, Vitest.</li>
+<li>RRF: Cormack, Clarke &amp; Büttcher, "Reciprocal Rank Fusion outperforms Condorcet and individual rank learning methods", SIGIR 2009.</li>
+</ul>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>

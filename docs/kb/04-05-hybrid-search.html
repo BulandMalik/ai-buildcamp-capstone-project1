@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.5 · Hybrid search — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Features › 4.5</div>
+<h1>4.5 · Hybrid search</h1>
+<p class="lede"><code>SearchPassages</code> is the library's published retrieval use case. It embeds the question, asks pgvector (cosine, HNSW) and Postgres full-text (<code>ts_rank_cd</code>) for 30 candidates each, restricted to the selected <em>ready</em> documents, fuses the two rank lists with Reciprocal Rank Fusion (k = 60) and hydrates the top results into <code>Passage</code> objects that carry text, page boxes and source. It has no HTTP route of its own: the assistant calls it through a qa port.</p>
+<div class="toc"></div>
+
+<h2 id="design">Overall design</h2>
+<figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant T as search_datasheets tool (qa)
+  participant S as SearchPassages
+  participant D as DocumentRepository
+  participant E as Embedder
+  participant V as PgVectorIndex
+  participant K as PgKeywordIndex
+  participant C as PgChunkRepository
+  T->>S: search(query, selected ids, 8)
+  loop each selected id
+    S->>D: get(id), keep if ready
+  end
+  S->>E: embed_query(question)
+  S->>V: search(vector, ready ids, 30)
+  S->>K: search(question, ready ids, 30)
+  S->>S: reciprocal_rank_fusion([dense, sparse], 8)
+  S->>C: get_many(fused ids) in fused order
+  S-->>T: list of Passage (document, text, provenance, section, score, source)
+</pre>
+<figcaption>Figure 4.5a — One search. Unready or unknown ids are dropped silently (<a href="07-gap-register.html#C-7">C-7</a>).</figcaption>
+</figure>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  subgraph qa["qa context"]
+    TOOL["LangGraphAssistant tool<br/>search_datasheets"]
+    WF["WorkflowAssistant"]
+    PORT["PassageSearch port<br/>(qa/application/ports.py)"]
+  end
+  subgraph lib["library context"]
+    SP["SearchPassages<br/>(application/published.py)"]
+    RRF["reciprocal_rank_fusion<br/>(domain/retrieval.py)"]
+    VI["PgVectorIndex"]
+    KI["PgKeywordIndex"]
+    CR["PgChunkRepository"]
+  end
+  TOOL --> PORT
+  WF --> PORT
+  PORT -. "wired by bootstrap/container.py" .-> SP
+  SP --> RRF
+  SP --> VI
+  SP --> KI
+  SP --> CR
+</pre>
+<figcaption>Figure 4.5b — Components. qa never imports library; the Protocol is satisfied structurally.</figcaption>
+</figure>
+
+<h2 id="data-model">Data model</h2>
+<div class="table-wrap"><table>
+<tr><th>Read from</th><th>What</th><th>Query</th></tr>
+<tr><td><code>chunk_vectors</code></td><td><code>chunk_id</code>, cosine score</td><td><code>SELECT chunk_id, 1 - (embedding &lt;=&gt; $v) … WHERE document_id = ANY($ids) ORDER BY embedding &lt;=&gt; $v LIMIT $n</code>; on pgvector ≥ 0.8 inside a transaction with <code>SET LOCAL hnsw.iterative_scan = strict_order</code> so the filter does not starve the HNSW result</td></tr>
+<tr><td><code>chunks.tsv</code></td><td><code>id</code>, <code>ts_rank_cd</code></td><td>Question tokenized with <code>to_tsvector('simple', …)</code>; stop words dropped (if others remain); at most 32 lexemes, each quoted, OR-ed: <code>'vdd' | 'max'</code>; ordered by score, document, ordinal</td></tr>
+<tr><td><code>chunks</code></td><td>text, provenance, section path, source</td><td><code>WHERE id = ANY($ids)</code>, re-ordered in Python to the fused order</td></tr>
+<tr><td><code>documents</code></td><td>status</td><td>One <code>get</code> per selected id (<a href="07-gap-register.html#P-1">P-1</a>)</td></tr>
+</table></div>
+<p><strong>Output</strong>: <code>shared.kernel.Passage(document_id, text, provenance, section_path, score, source)</code>. <code>score</code> is the RRF score (sum of <code>1/(60 + rank)</code>), comparable only within one search.</p>
+
+<h2 id="implementation">Implementation pattern &amp; details</h2>
+<ol class="steps">
+<li>Filter: keep ids whose document exists and <code>is_searchable</code> (<code>ready</code>). Empty list or blank question → <code>[]</code>.</li>
+<li><code>n = max(candidates, limit)</code>; <code>candidates</code> comes from <code>PROCUREMENT_RETRIEVAL_CANDIDATES</code> (30, ≤ 200).</li>
+<li>Dense and sparse searches run one after the other (not in parallel).</li>
+<li><code>reciprocal_rank_fusion</code> uses ranks only, so cosine and <code>ts_rank_cd</code> never need to be comparable; ties keep first-seen order.</li>
+<li><code>limit</code> is <strong>8, hard-coded</strong> in <code>LangGraphAssistant</code> (<code>top_k=8</code>) and <code>WorkflowAssistant</code> (<code>TOP_K = 8</code>); <code>PROCUREMENT_RETRIEVAL_TOP_K</code> is validated but never passed in (<a href="07-gap-register.html#C-4">C-4</a>, confirmed by grep).</li>
+<li>The keyword query is built safely: lexemes containing a quote or backslash are dropped and every lexeme is quoted, so user text cannot inject tsquery operators; all values are bound parameters.</li>
+<li>KPIs: <code>retrieval.searches{outcome=hit|empty}</code>, <code>retrieval.duration</code>, <code>vector_index.ops{store=pgvector,op=search}</code>, <code>model.calls{role=embedding}</code>.</li>
+</ol>
+<div class="callout"><p><strong>Why hybrid:</strong> datasheet questions mix meaning ("how much current in sleep?") with exact tokens (part numbers, pin names, <code>VDD</code>, <code>±0.5 ppm</code>). The 'simple' text config keeps those tokens unstemmed; vectors catch paraphrases.</p></div>
+
+<h2 id="testing">Testing</h2>
+<div class="table-wrap"><table>
+<tr><th>Test file</th><th>Tests</th><th>Covers</th><th>Status</th></tr>
+<tr><td><code>unit/library/test_published.py</code></td><td>4</td><td>Ready filter, fusion order, hydration, empty cases</td><td rowspan="5">passed <span class="tag verified">2026-12-06</span></td></tr>
+<tr><td><code>unit/library/test_retrieval_and_figures.py</code></td><td>3</td><td>RRF rules</td></tr>
+<tr><td><code>unit/library/test_ready_documents.py</code></td><td>3</td><td><code>ListReadyDocuments</code></td></tr>
+<tr><td><code>unit/library/test_vector_index_contract.py</code></td><td>4</td><td>Contract every <code>VectorIndex</code> adapter must pass</td></tr>
+<tr><td><code>integration/test_pg_indexing.py</code></td><td>9</td><td>Real pgvector + full text: filter by document, iterative scan, lexeme quoting</td></tr>
+</table></div>
+<p><strong>Recommended additions:</strong> a retrieval-quality eval (recall@8 over the golden sets in <code>docs/eval/</code>) that runs in CI with a fixed embedding fixture; a test that <code>PROCUREMENT_RETRIEVAL_TOP_K</code> reaches the assistant once C-4 is fixed; a batched <code>get_many</code> for documents (P-1).</p>
+
+<h2 id="local">How to test it locally</h2>
+<ol class="steps">
+<li>Adapters without a model: <code>make test-integration</code> with the DB up (verified, see 4.3).</li>
+<li>The fusion rule in isolation (no DB, no model):</li>
+</ol>
+<pre><code>cd backend &amp;&amp; uv run python -c "
+from uuid import uuid4
+from procurement_app.library.domain.retrieval import reciprocal_rank_fusion
+a, b, c = uuid4(), uuid4(), uuid4()
+for i, s in reciprocal_rank_fusion([[a, b], [b, c]], 3): print(i in (a, b, c), round(s, 5))"</code></pre>
+<p>Expected: <code>b</code> first (≈ 0.03252 = 1/62 + 1/61), then <code>a</code> and <code>c</code> (≈ 0.01639 and 0.01613). <span class="tag verified">verified locally 2026-12-06</span> End-to-end search needs a ready document, so a model and Docling (not run).</p>
+
+<h2 id="deployment">Deployment</h2>
+<ul>
+<li><strong>Config:</strong> <code>PROCUREMENT_RETRIEVAL_CANDIDATES</code> (used), <code>PROCUREMENT_RETRIEVAL_TOP_K</code> (ignored), embedding settings from 4.3.</li>
+<li><strong>Database:</strong> needs pgvector ≥ 0.8 for iterative HNSW scans (the compose image ships 0.8.x; older versions fall back to a plain filtered scan, which can return fewer than <code>n</code> rows).</li>
+<li><strong>Tuning:</strong> HNSW <code>ef_search</code> is left at the default; with many documents, raise it per transaction if recall drops.</li>
+</ul>
+
+<h2 id="gaps">Gaps</h2>
+<div class="table-wrap"><table>
+<tr><th>Severity</th><th>Gap</th><th>Impact</th></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-1">S-1</a> Any document id can be searched</td><td>No owner check; ids are the only boundary</td></tr>
+<tr><td><span class="badge cor">Correctness</span></td><td><a href="07-gap-register.html#C-4">C-4</a> <code>RETRIEVAL_TOP_K</code> ignored</td><td>Operators cannot tune context size</td></tr>
+<tr><td><span class="badge cor">Correctness</span></td><td><a href="07-gap-register.html#C-7">C-7</a> Unready documents dropped silently</td><td>"Not found in the selected documents" when the document is just not ready</td></tr>
+<tr><td><span class="badge cor">Correctness</span></td><td><a href="07-gap-register.html#C-5">C-5</a> Embedding model mismatch only logged</td><td>Dense ranking becomes noise; keyword half still works</td></tr>
+<tr><td><span class="badge sca">Scalability</span></td><td><a href="07-gap-register.html#P-1">P-1</a> One document lookup per selected id</td><td>N+1 queries per search and per tool call</td></tr>
+</table></div>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>

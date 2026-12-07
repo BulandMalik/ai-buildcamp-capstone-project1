@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>0 · AI-native development — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Section 0</div>
+<h1>0 · AI-native development: sub-agents, pipeline, skills and the harness</h1>
+<p class="lede">This codebase was built feature by feature by five AI sub-agents (planner, implementer, tester, security, pr) driven by one <code>/ship-feature</code> skill, with humans holding two gates. What keeps it safe is not the prompts but the <em>harness</em>: one source of truth for every AI tool, architecture tests that fail the build, permission deny rules for secrets, and CI that re-runs every gate. Read this first: every other page assumes you will extend the system the same way.</p>
+<div class="toc"></div>
+
+<h2 id="why">Why "AI-native" and what it changes</h2>
+<p>In a conventional repo, AI assistants are an add-on. Here the delivery process itself is defined for agents: the rules they follow (<code>AGENTS.md</code>), the roles they play (<code>.ai/agents/*.md</code>), the order they run in (<code>.ai/commands/ship-feature.md</code>), the files they must write (<code>.ai/templates/</code>) and the checks they cannot skip (<code>make ai-test</code>, <code>make ai-security</code>, architecture tests). The human approves the plan and the push; everything in between is executed and audited by agents.</p>
+<div class="table-wrap"><table>
+<tr><th>Concept</th><th>Where it lives</th><th>What it does for you</th></tr>
+<tr><td>Single source of truth</td><td><code>AGENTS.md</code>, <code>.ai/agents/</code>, <code>.ai/commands/</code>, <code>.ai/models.json</code>, <code>.ai/templates/</code></td><td>One set of rules and prompts for Cursor, Claude Code, VS Code Copilot and Codex</td></tr>
+<tr><td>Generated wrappers</td><td><code>.claude/agents/</code>, <code>.claude/skills/ship-feature/SKILL.md</code>, <code>.cursor/agents/</code>, <code>.github/agents/</code>, <code>.github/prompts/</code>, <code>.codex/agents/</code></td><td>Tool-specific files produced by <code>.ai/tools/sync.py</code> (<code>make ai-sync</code>); never edited by hand</td></tr>
+<tr><td>Sub-agents</td><td>planner, implementer, tester, security, pr</td><td>Narrow roles with their own model, effort and tool allow-list</td></tr>
+<tr><td>Skill / slash command</td><td><code>/ship-feature &lt;request&gt;</code></td><td>The orchestrator: branch, run folder, delegate, enforce gates and loop limits</td></tr>
+<tr><td>Handoff files</td><td><code>.ai/runs/&lt;run-id&gt;/01..05-*.md</code></td><td>Auditable, resumable record of each run; each agent reads only the previous files</td></tr>
+<tr><td>Harness</td><td>Architecture tests, deny rules, CI <code>ai-gates</code>, fakes, scripted LLM</td><td>Makes rule violations fail fast instead of relying on agent good behaviour</td></tr>
+</table></div>
+
+<h2 id="pipeline">The five-agent pipeline</h2>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  H1(["Human request<br/>/ship-feature ..."]) --> O["Orchestrator<br/>(main chat, ship-feature skill)"]
+  O --> P["planner<br/>01-plan.md"]
+  P --> G1{"Human approves plan?<br/>(or standing approval 3a)"}
+  G1 -- "yes" --> I["implementer<br/>code + 02-implementation.md"]
+  G1 -- "edit" --> P
+  I --> T["tester<br/>tests + 03-test-report.md"]
+  T -- "Verdict FAIL (max 2 loops)" --> I
+  T -- "Verdict PASS" --> S["security<br/>04-security-report.md"]
+  S -- "Verdict FAIL (max 2 loops)" --> I
+  S -- "Verdict PASS" --> R["pr<br/>05-pr.md, local commits"]
+  R --> G2{"Human approves push?"}
+  G2 -- "yes" --> D(["Draft PR<br/>CI re-runs gates"])
+</pre>
+<figcaption>Figure 0.1 — <code>/ship-feature</code> flow. Merging always needs a human; agents never approve themselves.</figcaption>
+</figure>
+<div class="table-wrap"><table>
+<tr><th>#</th><th>Agent</th><th>Writes</th><th>Gate to continue</th><th>Claude Code model / effort</th><th>Tools (Claude Code)</th></tr>
+<tr><td>1</td><td><code>planner</code></td><td><code>01-plan.md</code></td><td>Human approves (or standing approval)</td><td>opus / high</td><td>Read, Grep, Glob, Write, WebFetch, WebSearch</td></tr>
+<tr><td>2</td><td><code>implementer</code></td><td>code + <code>02-implementation.md</code></td><td>Builds, follows plan</td><td>fable / high</td><td>all (inherited)</td></tr>
+<tr><td>3</td><td><code>tester</code></td><td>tests + <code>03-test-report.md</code></td><td><code>Verdict: PASS</code></td><td>sonnet / medium</td><td>Read, Grep, Glob, Edit, Write, Bash</td></tr>
+<tr><td>4</td><td><code>security</code></td><td><code>04-security-report.md</code></td><td><code>Verdict: PASS</code> (no unaccepted High/Critical)</td><td>sonnet / high</td><td>Read, Grep, Glob, Write, Bash</td></tr>
+<tr><td>5</td><td><code>pr</code></td><td><code>05-pr.md</code>, local commits</td><td>Human approves push</td><td>haiku / low</td><td>Read, Grep, Glob, Write, Bash</td></tr>
+</table></div>
+<p class="small muted">Source: <code>AGENTS.md</code> pipeline table, <code>.ai/models.json</code> (<code>claude</code> block), <code>CLAUDE_TOOLS</code> in <code>.ai/tools/sync.py</code>. Per-tool model choices also exist for Cursor, VS Code and Codex in the same JSON. <span class="tag read">from code reading</span></p>
+
+<h3>Orchestrator rules (AGENTS.md)</h3>
+<ol class="steps">
+<li><code>run-id</code> = <code>YYYYMMDD-&lt;short-kebab-feature&gt;</code>; create <code>.ai/runs/&lt;run-id&gt;/</code> and copy the five templates.</li>
+<li>Work on <code>feat/&lt;short-kebab-feature&gt;</code>, never on <code>main</code>; a dirty tree stops the run.</li>
+<li>Stop after the planner for human approval. <strong>Standing approval (rule 3a)</strong> applies only when the human's request says so in words (for example "run the pipeline without confirmations"); it is recorded verbatim in <code>01-plan.md</code> and covers the plan gate and a <em>draft</em> PR only.</li>
+<li>Tester or security <code>FAIL</code> → back to implementer; <strong>max 2 loops per gate</strong>, then ask the human.</li>
+<li>Never push, open a PR or merge without explicit approval in chat. Merging always needs a human; High/Critical findings can only be accepted by a human.</li>
+<li>Each agent reads only the previous handoff files plus the code it needs, not the chat history.</li>
+</ol>
+
+<h2 id="skills">Skills, commands and how each tool sees them</h2>
+<p>The orchestrator is one markdown file, <code>.ai/commands/ship-feature.md</code>. <code>sync.py</code> turns it into a Claude Code <strong>skill</strong> (<code>.claude/skills/ship-feature/SKILL.md</code>, <code>disable-model-invocation: true</code>, so only a human typing <code>/ship-feature</code> starts it), a Copilot prompt (<code>.github/prompts/ship-feature.prompt.md</code>), and the Cursor skill/agents. The five agent prompts become per-tool sub-agent definitions with the model and tool list for that tool.</p>
+<div class="table-wrap"><table>
+<tr><th>Tool</th><th>Reads</th><th>Start a feature</th></tr>
+<tr><td>Claude Code</td><td><code>CLAUDE.md</code> (imports <code>AGENTS.md</code>), <code>.claude/agents/</code>, <code>.claude/skills/</code>, <code>.claude/settings.json</code></td><td><code>/ship-feature …</code></td></tr>
+<tr><td>Cursor</td><td><code>AGENTS.md</code>, <code>.cursor/rules/*.mdc</code> (architecture, python, go, pipeline), <code>.cursor/agents/</code>, <code>.claude/skills/</code></td><td><code>/ship-feature …</code></td></tr>
+<tr><td>VS Code Copilot</td><td><code>.github/copilot-instructions.md</code>, <code>AGENTS.md</code>, <code>.github/agents/*.agent.md</code>, <code>.github/prompts/</code></td><td><code>/ship-feature</code> or the planner with handoff buttons</td></tr>
+<tr><td>Codex</td><td><code>AGENTS.md</code>, <code>.codex/agents/*.toml</code>, <code>.codex/config.toml</code></td><td>"Ship this feature using the pipeline in AGENTS.md: …"</td></tr>
+</table></div>
+<div class="callout warn"><p><strong>Edit the source, never the wrapper.</strong> Change <code>AGENTS.md</code> or <code>.ai/</code>, run <code>make ai-sync</code>, commit both. CI runs <code>make ai-check</code> (<code>sync.py --check</code>) and fails when a generated file has drifted. Removing an agent from <code>.ai/</code> does not delete its old generated files.</p></div>
+
+<h2 id="harness">The harness: what stops an agent from breaking things</h2>
+<p>Prompts ask; the harness enforces. Every rule an agent could plausibly break has a mechanical check that runs in <code>make ai-test</code> (locally, by the tester agent, and in CI):</p>
+<div class="table-wrap"><table>
+<tr><th>Rule</th><th>Enforced by</th><th>Fails when</th></tr>
+<tr><td>Contexts never import each other or <code>bootstrap</code>; domain/application stay framework-free; hexagonal folder layout</td><td><code>backend/tests/architecture/test_layers.py</code></td><td>An import crosses a forbidden boundary</td></tr>
+<tr><td>Published use cases fit the downstream ports (structural typing)</td><td><code>backend/tests/architecture/test_context_contracts.py</code></td><td>library's <code>SearchPassages</code>/<code>DocumentFiles</code> or diagram's <code>AskAboutRegion</code> stop matching qa/diagram ports; MIN_REGION_AREA differs</td></tr>
+<tr><td>Every SQL statement carries the <code>app_tid</code> comment</td><td><code>tests/unit/library/test_sql_comment_usage.py</code></td><td>A <code>conn.execute</code> is not wrapped in <code>sql()</code></td></tr>
+<tr><td>pypdfium2 calls hold the process-wide lock</td><td><code>tests/unit/library/test_pdfium_lock_usage.py</code></td><td>A pdfium call outside <code>PDFIUM_LOCK</code></td></tr>
+<tr><td>Every port has a fake that still matches</td><td>Static conformance lines at the bottom of <code>tests/fakes.py</code> + mypy strict</td><td>A Protocol changes without its fake</td></tr>
+<tr><td>Frontend boundaries (no cross-feature imports, <code>fetch</code> only in <code>shared/api.ts</code>, env only in <code>config.ts</code>, no <code>dangerouslySetInnerHTML</code>)</td><td><code>frontend/src/architecture.test.ts</code></td><td>Any of those patterns appears</td></tr>
+<tr><td>LangGraph code is tested without a real model</td><td><code>tests/scripted_llm.py</code> (scripted replies and tool calls)</td><td>—</td></tr>
+<tr><td>KPI labels stay low-cardinality</td><td><code>check_labels</code> in <code>shared/telemetry.py</code> (also in <code>NoopTelemetry</code> used by tests)</td><td>A label not declared in <code>shared/kpis.py</code></td></tr>
+<tr><td>Lint, types, coverage ≥ 80 %</td><td><code>scripts/ai/test.sh</code>: ruff, ruff format, mypy strict, pytest-cov, frontend typecheck + vitest</td><td>Any finding</td></tr>
+<tr><td>No secrets, no vulnerable deps, SAST</td><td><code>scripts/ai/security.sh</code>: gitleaks, bandit, pip-audit (from <code>uv.lock</code>), semgrep <code>p/default</code>, <code>npm audit --audit-level=high</code></td><td>Any finding (missing scanner = Info, fatal with <code>AI_SECURITY_STRICT=1</code>)</td></tr>
+<tr><td>Agents never read secrets or customer datasheets</td><td><code>.claude/settings.json</code> deny rules, <code>.cursorignore</code>, "Sensitive files" in <code>AGENTS.md</code></td><td>Tool call is refused (observed while writing this KB: reading <code>*.env.example</code> through <code>cat</code> was denied)</td></tr>
+<tr><td>Gates are not taken on an agent's word</td><td><code>.github/workflows/ai-gates.yml</code> on every PR: <code>ai-check</code>, <code>ai-test</code>, gitleaks action, <code>ai-security</code></td><td>Any gate fails</td></tr>
+</table></div>
+<div class="callout bad"><p><strong>Current state of the security gate:</strong> <code>make ai-security</code> exits non-zero today because semgrep (1.187.0, <code>p/default</code>) reports five <code>github-actions-mutable-action-tag</code> findings in <code>.github/workflows/ai-gates.yml</code>. See <a href="07-gap-register.html#S-2">S-2</a>. <span class="tag verified">verified locally 2026-12-06</span></p></div>
+
+<h2 id="runs">Run history: what the agents built</h2>
+<div class="table-wrap"><table>
+<tr><th>Run folder</th><th>Feature (build-plan phase)</th><th>Test verdict</th><th>Security verdict</th><th>Notes</th></tr>
+<tr><td><code>20261202-phase1-document-upload</code></td><td>Upload, registry, blob store, job queue, worker skeleton (1)</td><td>PASS</td><td>FAIL → PASS</td><td>One security fix loop</td></tr>
+<tr><td><code>20261204-phase2-docling-parser</code></td><td>Docling in a child process, elements, metadata (2)</td><td>PASS</td><td>PASS</td><td>Plan approved with default answers Q1–Q9</td></tr>
+<tr><td><code>20261205-phase3-chunking-indexing</code></td><td>Chunking, embeddings, pgvector, full text (3)</td><td>PASS</td><td>PASS</td><td></td></tr>
+<tr><td><code>20261205-phase4-assistant-evals</code></td><td>LangGraph assistant, citation gate, Langfuse, evals (4)</td><td>PASS</td><td>PASS</td><td></td></tr>
+<tr><td><code>20261206-phase-5-web-ui</code></td><td>React UI (5)</td><td>PASS</td><td>PASS</td><td>Standing approval for phases 5–8</td></tr>
+<tr><td><code>20261206-phase-6-diagram-mode</code></td><td>Diagram mode (6)</td><td>PASS</td><td>PASS</td><td>Manual browser checks listed as not verified</td></tr>
+<tr><td><code>20261206-phase-7-milvus</code></td><td>Milvus swap (7)</td><td>—</td><td>—</td><td>Plan DRAFT; other files are untouched templates; no Milvus code on this branch</td></tr>
+<tr><td><code>20261206-eval-llm-judge</code></td><td>LLM-as-judge eval score</td><td>—</td><td>—</td><td>Plan DRAFT only</td></tr>
+</table></div>
+<p class="small muted">Verdicts read from the <code>Verdict:</code> lines of each report. <span class="tag read">from repository files</span></p>
+
+<h2 id="daily">Daily use</h2>
+<pre><code># whole pipeline (stops for plan approval, then before push)
+/ship-feature Phase 8 from docs/build-plan.md: hardening
+
+# one step at a time
+/planner ...            /implementer run-id 20261206-phase-8-hardening
+
+# resume after a break: everything is in the run folder
+"Continue run 20261206-phase-8-hardening from the tester step."
+
+# keep wrappers in sync after editing .ai/ or AGENTS.md
+make ai-sync &amp;&amp; make ai-check</code></pre>
+<p>Before planning any feature, agents (and humans) read <a href="02-architecture.html">docs/architecture.md</a> and the matching phase in <code>docs/build-plan.md</code>; the phase's acceptance criteria are the minimum for the plan. The <a href="05-playbook.html">playbook</a> in this KB is written so the planner can cite it.</p>
+
+<h2 id="limits">Limits and traps</h2>
+<ul>
+<li><strong>Model-per-agent is a preference</strong> in Cursor and VS Code (admin/plan can override); Claude Code honours it. Check which model actually ran on the first run.</li>
+<li><strong>Sub-agents cannot ask questions mid-run</strong> in Claude Code, so both human gates live in the orchestrator chat.</li>
+<li><strong>A scanner that cannot reach the network counts as a finding</strong> (fail closed); raw output goes to <code>.ai/security-raw/</code>, which AI tools may not read — re-run a scanner to a scratch location if you need the detail.</li>
+<li><strong>Standing approval is narrow</strong>: it never covers accepting a High/Critical, merging, pushing to <code>main</code>, force-pushing or exceeding two fix loops.</li>
+<li><strong>Agent verdicts can be stale</strong>: the phase-6 test report notes a flaky frontend test that passed on re-run; CI is the authority.</li>
+</ul>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>

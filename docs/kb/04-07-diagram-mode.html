@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.7 · Diagram mode (region questions) — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Features › 4.7</div>
+<h1>4.7 · Diagram mode (region questions)</h1>
+<p class="lede">The user draws a box on a PDF page (or snaps to a figure) and asks about it. The <code>diagram</code> context renders exactly that region with pypdfium2, extracts the text-layer words inside it, and asks the vision model with the crop plus those words as authoritative context. The answer is tagged <code>vision_model</code> (approximate). It is reachable directly (<code>POST /api/documents/{id}/regions/ask</code>) and as the assistant's <code>ask_about_selected_region</code> tool.</p>
+<div class="toc"></div>
+
+<h2 id="design">Overall design</h2>
+<figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant UI as PdfViewer (web)
+  participant R as diagram_router
+  participant U as AskAboutRegion
+  participant F as DocumentFiles (library, published)
+  participant P as PdfiumRenderer
+  participant V as OpenAICompatVision
+  UI->>R: POST /api/documents/{id}/regions/ask {page, bbox, question}
+  R->>U: execute(RegionQuestion)
+  U->>F: pdf_path(id)
+  Note right of F: 404 unknown, 409 not ready
+  U->>P: render_region(path, page, bbox, 220 dpi)
+  U->>P: words_in_region(path, page, bbox)
+  Note right of P: both under PDFIUM_LOCK, 422 page out of range
+  U->>V: ask(png, question, text-layer context)
+  V-->>U: answer text (503 on provider error)
+  U-->>R: RegionAnswer(text, crop_png, region_text)
+  R-->>UI: {answer, crop_png_base64, region_text, source: "vision_model"}
+</pre>
+<figcaption>Figure 4.7a — Direct region question.</figcaption>
+</figure>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  subgraph diagram["diagram context"]
+    RT["adapters/inbound/http.py<br/>diagram_router"]
+    UC["application/ask_region.py<br/>AskAboutRegion"]
+    PR["application/prompts.py<br/>format_region_context"]
+    PORTS["ports: DocumentFileLocator,<br/>PageRenderer, VisionModel"]
+    VA["adapters/outbound/openai_compat/vision.py"]
+  end
+  subgraph library["library context"]
+    DF["DocumentFiles (published)"]
+    REN["pdfium/renderer.py<br/>PdfiumRenderer"]
+  end
+  subgraph qa["qa context"]
+    TOOL["ask_about_selected_region tool<br/>(RegionQuestionAnswerer port)"]
+  end
+  RT --> UC
+  UC --> PR
+  UC --> PORTS
+  PORTS -. "bootstrap wires" .-> DF
+  PORTS -. "bootstrap wires" .-> REN
+  PORTS -.-> VA
+  TOOL -. "bootstrap passes AskAboutRegion.answer" .-> UC
+</pre>
+<figcaption>Figure 4.7b — Components. The renderer lives in library (it owns PDFs); diagram sees it only through its own <code>PageRenderer</code> port.</figcaption>
+</figure>
+
+<h2 id="data-model">Data model</h2>
+<p>Nothing is stored. Inputs and outputs:</p>
+<div class="table-wrap"><table>
+<tr><th>Object</th><th>Fields</th><th>Rules</th></tr>
+<tr><td><code>RegionAskIn</code></td><td><code>page</code> (≥ 1), <code>bbox</code> [x0, y0, x1, y1], <code>question</code> (1–2000, trimmed)</td><td>BBox normalized [0,1], top-left origin, non-empty; area ≥ <code>MIN_REGION_AREA</code> 0.0005 (≈ 1 % × 5 % of a page)</td></tr>
+<tr><td>Crop</td><td>PNG</td><td>Default 220 dpi (<code>PROCUREMENT_REGION_RENDER_DPI</code>, 72–600), long side capped at <code>MAX_CROP_PX</code> 1600 px</td></tr>
+<tr><td>Region text</td><td>Words from the text layer inside the box</td><td>NUL stripped, whitespace collapsed, ≤ <code>MAX_REGION_CHARS</code> 4000</td></tr>
+<tr><td>Response</td><td><code>document_id</code>, <code>page</code>, <code>bbox</code>, <code>answer</code>, <code>crop_png_base64</code>, <code>region_text</code>, <code>source: "vision_model"</code></td><td>The UI shows the exact crop the model saw</td></tr>
+</table></div>
+
+<h2 id="implementation">Implementation pattern &amp; details</h2>
+<ol class="steps">
+<li><strong>Validation at the edge</strong>: Pydantic plus <code>BBox</code> (raises <code>InvalidBBoxError</code>, a <code>ValueError</code>) → 422. The domain <code>RegionQuestion</code> repeats the checks so non-HTTP callers (the qa tool) are safe too.</li>
+<li><strong>Locate</strong>: <code>DocumentFiles.pdf_path</code> → <code>DocumentNotFoundError</code> (404) or <code>DocumentNotReadyError</code> (409, "document is not ready yet"). A missing blob (<code>FileNotFoundError</code>) is reported as not found.</li>
+<li><strong>Render</strong>: pypdfium2 is not thread-safe, so every call (open → render → close) holds the process-wide <code>PDFIUM_LOCK</code>; <code>test_pdfium_lock_usage.py</code> checks this statically. Rotation is handled: the crop is cut in displayed orientation.</li>
+<li><strong>Prompt</strong>: <code>format_region_context(words, page)</code> labels the text-layer words as authoritative (a printed value beats a value read off a curve); the vision model gets the image as a <code>data:image/png;base64</code> URL.</li>
+<li><strong>Errors</strong>: SDK exceptions become <code>VisionModelError</code> with only provider, error class and HTTP status — never the SDK message (which could echo the request or base64 image). Router → 503 with "The vision model could not answer right now…".</li>
+<li><strong>KPIs</strong>: <code>diagram.questions{outcome}</code>, <code>model.calls/duration/tokens{role=vision}</code>.</li>
+<li><strong>Inside chat</strong>: when <code>ChatIn.region</code> is set, the agent gets the region tool; its answer becomes a <code>Passage</code> with section "Selected region" and source <code>vision_model</code>, so it can be cited like any other source.</li>
+</ol>
+<div class="callout"><p><strong>Rule from AGENTS.md:</strong> values read from figures are approximate and a table value wins over a figure value. Keep that in prompts and in the UI label; do not present a vision answer as a datasheet fact.</p></div>
+
+<h2 id="testing">Testing</h2>
+<div class="table-wrap"><table>
+<tr><th>Test file</th><th>Tests</th><th>Covers</th><th>Status</th></tr>
+<tr><td><code>unit/diagram/test_ask_region.py</code></td><td>10</td><td>Order of steps, missing blob, error passthrough, KPI</td><td rowspan="6">passed <span class="tag verified">2026-12-06</span></td></tr>
+<tr><td><code>unit/diagram/test_diagram_api.py</code></td><td>19</td><td>Status codes 404/409/422/503, response shape, tiny regions</td></tr>
+<tr><td><code>unit/diagram/test_region_question.py</code></td><td>5</td><td>Domain validation</td></tr>
+<tr><td><code>unit/diagram/test_vision_adapter.py</code></td><td>10</td><td>Request shape, error scrubbing, token KPIs</td></tr>
+<tr><td><code>unit/library/test_pdfium_renderer.py</code></td><td>20</td><td>Crops, rotation, size cap, words in region (synthetic PDFs)</td></tr>
+<tr><td><code>unit/library/test_pdfium_lock_usage.py</code></td><td>6</td><td>Every pypdfium2 call holds the lock</td></tr>
+<tr><td><code>integration/test_diagram_sit7101.py</code></td><td>1</td><td>Real datasheet region</td><td><strong>skipped</strong>: private fixture not present (by design)</td></tr>
+</table></div>
+<p><strong>Recommended additions:</strong> a synthetic-PDF version of the region integration test so CI covers it; a concurrency test (two region questions at once) to confirm the lock serializes without deadlock.</p>
+
+<h2 id="local">How to test it locally</h2>
+<pre><code>curl -s -X POST "$API/documents/$ID/regions/ask" -H 'Content-Type: application/json' \
+  -d '{"page":1,"bbox":[0.1,0.1,0.6,0.4],"question":"What does this block show?"}'</code></pre>
+<ul>
+<li>Document not ready → <code>409 {"detail":"document is not ready yet"}</code>. <span class="tag verified">observed 2026-12-06</span></li>
+<li><code>bbox</code> outside [0,1] or <code>[0.1,0.1,0.11,0.11]</code> (too small) → 422. <span class="tag read">from code reading</span></li>
+<li>Ready document with an unreachable model → 503 with the safe message; with a vision-capable model → JSON with <code>answer</code> and <code>crop_png_base64</code> (decode it to see the crop). Needs Docling + model (not run here).</li>
+</ul>
+
+<h2 id="deployment">Deployment</h2>
+<ul>
+<li><strong>Config:</strong> <code>PROCUREMENT_VISION_MODEL</code> (default deployment name <code>chat</code>, must be vision-capable), <code>PROCUREMENT_LLM_PROVIDER</code> (vision uses the LLM provider), <code>PROCUREMENT_REGION_RENDER_DPI</code>, <code>PROCUREMENT_MODEL_TIMEOUT_S</code>.</li>
+<li><strong>Runs in the API process</strong> (not the worker): rendering is CPU work under a global lock, so concurrent region questions queue behind each other.</li>
+<li><strong>Privacy:</strong> the crop image is sent to the provider (and its text to Langfuse when enabled) (<a href="07-gap-register.html#S-4">S-4</a>).</li>
+</ul>
+
+<h2 id="gaps">Gaps</h2>
+<div class="table-wrap"><table>
+<tr><th>Severity</th><th>Gap</th><th>Impact</th></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-1">S-1</a> Any document can be rendered and queried</td><td>No ownership check</td></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-6">S-6</a> No rate limit on vision calls</td><td>Most expensive endpoint is unthrottled</td></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-4">S-4</a> Crops leave the machine with cloud providers</td><td>NDA exposure</td></tr>
+<tr><td><span class="badge sca">Scalability</span></td><td><a href="07-gap-register.html#P-4">P-4</a> Sync handler + global PDFium lock</td><td>Region questions serialize and hold threads</td></tr>
+<tr><td><span class="badge mai">Maintainability</span></td><td><a href="07-gap-register.html#M-4">M-4</a> Region integration test needs a private file</td><td>Never runs in CI</td></tr>
+</table></div>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>

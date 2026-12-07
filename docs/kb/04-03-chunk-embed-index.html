@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.3 · Chunk, embed &amp; index — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Features › 4.3</div>
+<h1>4.3 · Chunk, embed &amp; index</h1>
+<p class="lede">After parsing, the same job turns the cleaned elements into structure-aware chunks (pure domain code), embeds them in batches of 64 through the OpenAI-compatible embedder, and writes them to three ports: <code>ChunkRepository</code> (Postgres, system of record), <code>VectorIndex</code> (pgvector, ids + vectors only) and <code>KeywordIndex</code> (a generated <code>tsvector</code> column). Only then is the document <code>ready</code>.</p>
+<div class="toc"></div>
+
+<h2 id="design">Overall design</h2>
+<figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant P as ProcessNextJob._index
+  participant D as PgDocumentRepository
+  participant K as chunk_elements (domain)
+  participant M as OpenAICompatEmbedder
+  participant CR as PgChunkRepository
+  participant VI as PgVectorIndex
+  participant KI as PgKeywordIndex
+  P->>D: update(report_step(CHUNKING))
+  P->>K: chunk_elements(id, title, elements, 1200, 200)
+  K-->>P: list of Chunk (text + embed_text)
+  P->>D: update(report_step(EMBEDDING))
+  P->>M: embed_documents(embed_texts)
+  loop batches of 64
+    M->>M: embeddings.create(model, input, dimensions?)
+  end
+  M-->>P: vectors (checked: count and dimension)
+  P->>D: update(report_step(STORING))
+  P->>CR: replace(document_id, chunks) [own transaction]
+  P->>VI: upsert(document_id, ids, vectors, model) [own transaction]
+  P->>KI: index() is a no-op, tsv is generated
+  P->>D: save(mark_ready())
+</pre>
+<figcaption>Figure 4.3a — Indexing steps of one job. <code>update</code> returns false if the document was deleted meanwhile, which raises <code>DocumentGoneError</code> and cancels the job.</figcaption>
+</figure>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  PNJ["ProcessNextJob<br/>(library/application/ingestion.py)"] --> CH["domain/chunking.py<br/>chunk_elements"]
+  PNJ --> EP["Embedder port"]
+  EP -.implements.- EMB["openai_compat/embedder.py<br/>OpenAICompatEmbedder"]
+  EMB --> SDK["openai.OpenAI client<br/>(built in bootstrap: base URL, key,<br/>timeout, retries)"]
+  PNJ --> CRP["ChunkRepository port"] -.- PGC["postgres/chunks.py"]
+  PNJ --> VIP["VectorIndex port"] -.- PGV["pgvector/vector_index.py"]
+  PNJ --> KIP["KeywordIndex port"] -.- PGK["postgres/keywords.py"]
+  BOOT["bootstrap/container.py<br/>build_vector_index"] --> PGV
+  CHK["CheckEmbeddingModel<br/>(startup, logs only)"] --> VIP
+</pre>
+<figcaption>Figure 4.3b — Components. The vector store is chosen in bootstrap; only <code>pgvector</code> with dimension 1024 is accepted today.</figcaption>
+</figure>
+
+<h2 id="data-model">Data model</h2>
+<div class="table-wrap"><table>
+<tr><th>Table</th><th>Columns</th><th>Notes</th></tr>
+<tr><td><code>chunks</code></td><td><code>id</code>, <code>document_id</code> (FK cascade), <code>ordinal</code>, <code>kind</code>, <code>source</code>, <code>text</code> (shown and cited), <code>embed_text</code> (<code>"title | section path | label"</code> + newline + text), <code>section_path text[]</code>, <code>provenance jsonb</code>, <code>tsv</code> generated <code>to_tsvector('simple', embed_text)</code></td><td>Indexes: <code>(document_id, ordinal)</code>, GIN on <code>tsv</code>. 'simple' = no stemming, so part numbers and units stay as written.</td></tr>
+<tr><td><code>chunk_vectors</code></td><td><code>chunk_id</code> (PK, FK cascade to chunks), <code>document_id</code>, <code>embedding vector(1024)</code>, <code>embedding_model</code></td><td>HNSW index, <code>vector_cosine_ops</code>; index on <code>document_id</code>. Dimension fixed by migration <code>0003</code>.</td></tr>
+<tr><td><code>documents.stage_progress</code></td><td><code>{"stage":"indexing","step":"chunking|embedding|storing"}</code></td><td>Read by the library list to show the step.</td></tr>
+</table></div>
+<p><strong>Chunking rules</strong> (docstring of <code>domain/chunking.py</code>, from code reading):</p>
+<ul>
+<li>A heading closes the running prose chunk and is never a chunk itself; page furniture is ignored; a change of section or of content source also closes the chunk, so no chunk crosses a section.</li>
+<li>Prose is cut at sentence boundaries into chunks of at most <code>max_chars</code> (1200); the next chunk of the same section starts with whole trailing sentences that fit in <code>overlap_chars</code> (200).</li>
+<li>Tables never overlap data rows; every slice repeats caption, header rows and group banner (e.g. "Holdover"). A single row longer than the limit is kept whole and logged at WARNING.</li>
+<li>Figures become caption + parser text, plus one <code>VISION_MODEL</code> chunk when a figure description is supplied — which never happens today (<a href="07-gap-register.html#C-3">C-3</a>).</li>
+</ul>
+
+<h2 id="implementation">Implementation pattern &amp; details</h2>
+<ol class="steps">
+<li><code>_ingest</code> calls <code>_index(document, metadata, elements)</code> right after <code>start_indexing</code>.</li>
+<li>Each step first calls <code>_report_step</code>, which uses <code>documents.update</code> (never re-creates a deleted row). A delete during indexing therefore stops the job with outcome <code>cancelled</code>.</li>
+<li><code>chunk_elements</code> is pure and deterministic; ids come from an injected factory. Settings: <code>PROCUREMENT_CHUNK_MAX_CHARS</code> (200–8000, default 1200) and <code>PROCUREMENT_CHUNK_OVERLAP_CHARS</code> (default 200, must be &lt; half of max).</li>
+<li><code>OpenAICompatEmbedder.embed_documents</code> sends <code>BATCH_SIZE = 64</code> texts per call; sends <code>dimensions</code> only to <code>text-embedding-3</code> models; checks the count and the dimension of every vector. SDK errors become <code>EmbeddingError</code> carrying only provider and error class — never the SDK message, which could echo request content.</li>
+<li><code>PgChunkRepository.replace</code>: one transaction, <code>DELETE</code> then <code>INSERT</code> per chunk. <code>PgVectorIndex.upsert</code>: a second transaction, <code>DELETE</code> then <code>INSERT</code>. Both use parameterized SQL through <code>sql()</code>, which prefixes the app_tid comment. A crash between the two leaves chunks without vectors, but the document stays <code>indexing</code>, so crash recovery re-runs the whole job (from code reading).</li>
+<li><code>PgKeywordIndex.index</code> and <code>delete_document</code> are no-ops: the <code>tsv</code> column is generated by Postgres.</li>
+<li>Failures: <code>EmbeddingError</code> and others are <strong>not final</strong>, so the job is requeued until <code>PROCUREMENT_JOB_MAX_ATTEMPTS</code> (default 2); the user then sees <code>processing failed because of an internal error</code> (or the storage text for <code>OSError</code>).</li>
+<li>Startup: <code>CheckEmbeddingModel</code> compares <code>SELECT DISTINCT embedding_model FROM chunk_vectors</code> with the configured model and <strong>only logs</strong> an error when they differ (<a href="07-gap-register.html#C-5">C-5</a>).</li>
+<li>KPIs: <code>ingestion.stage.runs/duration{stage=chunk|embed|index}</code>, <code>model.calls/duration/tokens{role=embedding}</code>, <code>vector_index.ops{store,op}</code>.</li>
+</ol>
+<div class="callout warn"><p><strong>Changing the embedding model</strong> means re-indexing every document (vectors from different models are not comparable) and, for a new dimension, a new migration — <code>vector(1024)</code> is fixed in SQL and <code>build_vector_index</code> refuses any other dimension with <code>UnsupportedVectorStoreError</code>. There is <strong>no re-index endpoint</strong> today: <code>POST /retry</code> accepts only <code>failed</code> documents (409 otherwise), so a <code>ready</code> document must be deleted and uploaded again. The domain already allows <code>ready → queued</code>; adding the endpoint is part of <a href="07-gap-register.html#C-5">C-5</a>. <span class="tag read">from code reading</span></p></div>
+
+<h2 id="testing">Testing</h2>
+<div class="table-wrap"><table>
+<tr><th>Test file</th><th>Tests</th><th>Covers</th><th>Status</th></tr>
+<tr><td><code>unit/library/test_chunking.py</code></td><td>33</td><td>Sentence cut, overlap, sections, tables (header repeat, long rows), figures, headers</td><td rowspan="5">passed <span class="tag verified">2026-12-06</span></td></tr>
+<tr><td><code>unit/library/test_ingestion_indexing.py</code></td><td>11</td><td>Steps reported, empty documents, deletion mid-index, ready at the end</td></tr>
+<tr><td><code>unit/library/test_embedder.py</code></td><td>18</td><td>Batching, <code>dimensions</code> rule, count/dimension checks, error message scrubbing</td></tr>
+<tr><td><code>unit/library/test_vector_index_contract.py</code></td><td>4</td><td>Shared contract every <code>VectorIndex</code> must pass (run against the fake)</td></tr>
+<tr><td><code>integration/test_pg_indexing.py</code></td><td>9</td><td>Real pgvector + full-text: replace, search, cascade, model listing (passed against PG 17 + vector 0.8.7)</td></tr>
+</table></div>
+<p><strong>Recommended additions:</strong> a test that a non-final indexing error on the last attempt leaves no half-written chunks visible to search (documents are filtered to <code>ready</code>, so this should hold — verify); a test that a model mismatch is surfaced on a readiness endpoint once <a href="07-gap-register.html#C-5">C-5</a> is fixed.</p>
+
+<h2 id="local">How to test it locally</h2>
+<ol class="steps">
+<li>Needs a reachable embedding model. Cheapest fully local option: Ollama with an embedding model that outputs 1024 dimensions (for example <code>bge-m3</code> or <code>mxbai-embed-large</code> — check the model card), with <code>PROCUREMENT_EMBEDDING_PROVIDER=ollama</code> and <code>PROCUREMENT_EMBEDDING_MODEL=&lt;name&gt;</code>.</li>
+<li>Run the integration tests without any model: <code>make test-integration</code> (the Makefile says it needs the stack up; here it ran against a throwaway pgvector container) — this exercises the pgvector and full-text adapters. <span class="tag verified">41 passed, 1 skipped, 2026-12-06</span></li>
+<li>End to end needs Docling too (see <a href="04-02-parsing-elements.html#local">4.2</a>). Not run here: no real model and no Docling were available. <span class="tag read">from code reading</span></li>
+<li>Expected: <code>stage_progress.step</code> walks <code>chunking → embedding → storing</code>; then:</li>
+</ol>
+<pre><code>SELECT count(*), min(length(text)), max(length(embed_text)) FROM chunks WHERE document_id = '&lt;id&gt;';
+SELECT embedding_model, count(*) FROM chunk_vectors WHERE document_id = '&lt;id&gt;' GROUP BY 1;
+SELECT ordinal, kind, left(embed_text, 80) FROM chunks WHERE document_id = '&lt;id&gt;' ORDER BY ordinal LIMIT 10;</code></pre>
+
+<h2 id="deployment">Deployment</h2>
+<ul>
+<li><strong>Config:</strong> <code>PROCUREMENT_EMBEDDING_PROVIDER</code>, <code>PROCUREMENT_EMBEDDING_MODEL</code>, <code>PROCUREMENT_EMBEDDING_DIM</code> (must be 1024 with pgvector), <code>PROCUREMENT_MODEL_TIMEOUT_S</code>, <code>PROCUREMENT_CHUNK_*</code>, <code>PROCUREMENT_VECTOR_STORE</code> (only <code>pgvector</code> works). Provider keys come from env (<code>SecretStr</code>); cloud providers need <code>PROCUREMENT_ALLOW_EXTERNAL_MODELS=true</code>.</li>
+<li><strong>Migrations:</strong> <code>0003_chunks_vectors.sql</code>; needs the <code>vector</code> extension from <code>db/init/</code>.</li>
+<li><strong>Go-live checks:</strong> no <code>embedding model mismatch</code> error in API/worker logs at startup; one synthetic document reaches <code>ready</code>; <code>chunk_vectors</code> count equals <code>chunks</code> count.</li>
+<li><strong>Data leaving the machine:</strong> with Azure OpenAI or OpenAI every chunk's <code>embed_text</code> is sent to the provider (<a href="07-gap-register.html#S-4">S-4</a>).</li>
+<li><strong>Rollback:</strong> code rollback is safe; a model rollback needs every document re-indexed (delete and re-upload until a re-index endpoint exists).</li>
+</ul>
+
+<h2 id="gaps">Gaps</h2>
+<div class="table-wrap"><table>
+<tr><th>Severity</th><th>Gap</th><th>Impact</th></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-4">S-4</a> Datasheet text sent to cloud embedding providers</td><td>NDA content leaves the machine when a cloud provider is configured</td></tr>
+<tr><td><span class="badge cor">Correctness</span></td><td><a href="07-gap-register.html#C-3">C-3</a> No figure descriptions</td><td>Graph and diagram contents are never indexed</td></tr>
+<tr><td><span class="badge cor">Correctness</span></td><td><a href="07-gap-register.html#C-5">C-5</a> Model mismatch only logged</td><td>Searches silently compare vectors from different models</td></tr>
+<tr><td><span class="badge sca">Scalability</span></td><td><a href="07-gap-register.html#P-3">P-3</a> Sequential worker; embedding calls are sequential batches</td><td>Throughput bound by one job and model latency</td></tr>
+<tr><td><span class="badge mai">Maintainability</span></td><td><a href="07-gap-register.html#M-2">M-2</a> Dead vector-store settings (Milvus, FAISS)</td><td>Settings suggest options that do not exist</td></tr>
+</table></div>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>
