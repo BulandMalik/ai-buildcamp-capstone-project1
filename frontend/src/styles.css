@@ -1,0 +1,133 @@
+/* Plain CSS for the whole UI. Layout: library | chat | viewer. */
+:root {
+  --bg: #f6f7f9;
+  --panel: #ffffff;
+  --border: #d6dae1;
+  --text: #1c2330;
+  --muted: #5d6676;
+  --accent: #1f5fbf;
+  --good: #1b7a3d;
+  --warn: #9a6200;
+  --bad: #b3261e;
+  --info: #1f5fbf;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--text);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); }
+h1, h2 { margin: 0; }
+h1 { font-size: 1.15rem; }
+h2 { font-size: 1rem; margin-bottom: 0.5rem; }
+button { font: inherit; }
+
+.visually-hidden {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+  overflow: hidden; clip: rect(0 0 0 0); border: 0; white-space: nowrap;
+}
+
+.app { display: flex; flex-direction: column; height: 100vh; }
+.app-header {
+  display: flex; align-items: center; gap: 12px; padding: 8px 16px;
+  background: var(--panel); border-bottom: 1px solid var(--border);
+}
+.app-main {
+  flex: 1; min-height: 0; display: grid; gap: 12px; padding: 12px;
+  grid-template-columns: minmax(260px, 22%) minmax(320px, 1fr) minmax(360px, 1.3fr);
+}
+.pane {
+  min-height: 0; overflow: auto; background: var(--panel);
+  border: 1px solid var(--border); border-radius: 8px; padding: 12px;
+}
+.pane-chat, .pane-viewer { display: flex; flex-direction: column; }
+.pane-chat > section, .pane-viewer > section { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+
+.hint { color: var(--muted); font-size: 0.9rem; margin: 6px 0; }
+.notice { color: var(--muted); font-size: 0.9rem; margin: 4px 0; }
+.error-text { color: var(--bad); font-size: 0.9rem; margin: 4px 0; }
+.error-ref { font-family: ui-monospace, monospace; font-size: 0.8rem; }
+
+.btn {
+  display: inline-block; padding: 4px 10px; border-radius: 6px; cursor: pointer;
+  border: 1px solid var(--border); background: #fff; color: var(--text);
+}
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.btn:focus-visible, .chip:focus-visible, .doc-title:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+.btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn-danger { color: var(--bad); border-color: var(--bad); }
+
+.badge {
+  display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 0.75rem;
+  border: 1px solid currentColor;
+}
+.badge-neutral { color: var(--muted); }
+.badge-good { color: var(--good); }
+.badge-warn { color: var(--warn); }
+.badge-bad { color: var(--bad); }
+.badge-info { color: var(--info); }
+
+/* Library */
+.dropzone {
+  border: 2px dashed var(--border); border-radius: 8px; padding: 12px; text-align: center;
+}
+.dropzone p { margin: 0 0 8px; color: var(--muted); }
+.dropzone-over { border-color: var(--accent); background: #eef4ff; }
+.doc-list { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 8px; }
+.doc-row { border: 1px solid var(--border); border-radius: 8px; padding: 8px; }
+.doc-head { display: flex; align-items: center; gap: 8px; }
+.doc-title {
+  flex: 1; text-align: left; background: none; border: 0; padding: 0; cursor: pointer;
+  color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.doc-error { color: var(--bad); font-size: 0.85rem; margin: 6px 0 0; }
+.doc-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.timeline { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 6px 0 0; padding: 0; font-size: 0.8rem; }
+.stage-done { color: var(--good); }
+.stage-active { color: var(--info); font-weight: 600; }
+.stage-pending { color: var(--muted); }
+.stage-failed { color: var(--bad); font-weight: 600; }
+.stage-detail { font-weight: 400; }
+
+/* Chat */
+.turns { flex: 1; min-height: 0; overflow: auto; display: grid; gap: 12px; align-content: start; }
+.turn { display: grid; gap: 6px; }
+.question { margin: 0; font-weight: 600; }
+.steps { margin: 0; padding-left: 1.2rem; color: var(--muted); font-size: 0.85rem; }
+.step-current { color: var(--text); }
+.answer { border-left: 4px solid var(--border); padding: 6px 10px; border-radius: 4px; background: #fafbfc; }
+.answer p { margin: 0; white-space: pre-wrap; }
+.answer-draft { color: var(--muted); }
+.answer-label { display: block; font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; margin-bottom: 2px; }
+.answer-cited { border-left-color: var(--good); }
+.answer-cited .answer-label { color: var(--good); }
+.answer-general { border-left-color: var(--warn); }
+.answer-general .answer-label { color: var(--warn); }
+.answer-library { border-left-color: var(--info); }
+.answer-library .answer-label { color: var(--info); }
+.answer-not_found { border-left-color: var(--muted); }
+.answer-not_found .answer-label { color: var(--muted); }
+.answer-refused { border-left-color: var(--bad); background: #fdf3f2; }
+.answer-refused .answer-label { color: var(--bad); }
+.citations { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.chip {
+  border: 1px solid var(--accent); color: var(--accent); background: #fff;
+  border-radius: 999px; padding: 1px 8px; font-size: 0.8rem; cursor: pointer;
+}
+.chip-marker { padding: 0 4px; margin: 0 1px; }
+.chip-approximate { border-style: dashed; }
+.chip-note { font-style: italic; }
+.ask { display: flex; gap: 8px; align-items: flex-end; margin-top: 8px; }
+.ask textarea { flex: 1; resize: vertical; font: inherit; padding: 6px; border: 1px solid var(--border); border-radius: 6px; }
+
+/* Viewer */
+.viewer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+.viewer-title { flex: 1 1 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.approximate { color: var(--warn); font-size: 0.8rem; }
+.viewer-body { flex: 1; min-height: 0; overflow: auto; background: #e9ecf1; padding: 8px; }
+.pdf-page { position: relative; display: inline-block; background: #fff; box-shadow: 0 1px 4px rgb(0 0 0 / 0.25); }
+.pdf-page .react-pdf__Page { position: relative; }
+.highlight-layer { position: absolute; inset: 0; pointer-events: none; }
+.highlight {
+  position: absolute; background: rgb(255 214 0 / 0.35); outline: 2px solid rgb(230 160 0 / 0.9);
+}

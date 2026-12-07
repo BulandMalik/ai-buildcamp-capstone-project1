@@ -139,6 +139,7 @@ def test_documents_routes_are_mounted() -> None:
         "/api/documents",
         "/api/documents/{document_id}/file",
         "/api/documents/{document_id}/elements",
+        "/api/documents/{document_id}/retry",
     } <= paths
 
 

@@ -131,6 +131,98 @@ def test_job_walks_the_document_to_ready() -> None:
     assert env.worker.run_once() is False
 
 
+class StageRecordingRepo(FakeDocumentRepository):
+    """Remembers the `stage` of every saved or updated document, in order."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stages: list[str] = []
+
+    def save(self, document: Document) -> None:
+        self.stages.append(document.stage)
+        super().save(document)
+
+    def update(self, document: Document) -> bool:
+        self.stages.append(document.stage)
+        return super().update(document)
+
+
+def test_the_stage_goes_through_every_step_in_order() -> None:
+    repo = StageRecordingRepo()
+    env = Env(repo)
+    doc = env.add()
+    repo.stages.clear()
+
+    env.worker.run_once()
+
+    # saves and updates in order; the parser fake reports progress, which stays "parsing"
+    stages = [s for i, s in enumerate(repo.stages) if i == 0 or s != repo.stages[i - 1]]
+    assert stages == ["parsing", "indexing", "chunking", "embedding", "storing", "ready"]
+    ready = repo.get(doc.id)
+    assert ready is not None and ready.step is None and ready.failed_stage is None
+
+
+@pytest.mark.parametrize("step", ["chunking", "embedding", "storing"])
+def test_a_failure_keeps_the_stage_it_happened_in(step: str) -> None:
+    env = Env(max_attempts=1)
+    doc = env.add()
+    boom = RuntimeError("boom")
+    if step == "chunking":
+        env.worker._chunk_max_chars = 0  # chunking rejects this
+    elif step == "embedding":
+
+        def fail_embedding(texts: object) -> list[list[float]]:
+            raise boom
+
+        env.embedder.embed_documents = fail_embedding  # type: ignore[method-assign]
+    else:
+
+        def fail_storing(*args: object, **kwargs: object) -> None:
+            raise boom
+
+        env.chunks.replace = fail_storing  # type: ignore[method-assign]
+
+    env.worker.run_once()
+
+    failed = env.repo.get(doc.id)
+    assert failed is not None and failed.status is DocumentStatus.FAILED
+    assert failed.failed_stage == step and failed.error == INTERNAL_ERROR
+
+
+def test_a_parse_failure_records_parsing_as_the_failed_stage() -> None:
+    env = Env(max_attempts=1)
+    doc = env.add(broken=True)
+    env.worker.run_once()
+    failed = env.repo.get(doc.id)
+    assert failed is not None and failed.failed_stage == "parsing"
+
+
+def test_a_failed_reindex_of_a_ready_document_records_its_stage() -> None:
+    env = Env(max_attempts=1)
+    doc = env.add()
+    env.worker.run_once()  # ready
+    env.parser.error = ValueError("broken now")
+    env.queue.enqueue(doc.id, TID)
+    env.worker.run_once()
+    failed = env.repo.get(doc.id)
+    assert failed is not None and failed.failed_stage == "parsing"
+
+
+def test_a_document_deleted_between_steps_completes_the_job() -> None:
+    class DeletingRepo(FakeDocumentRepository):
+        def update(self, document: Document) -> bool:
+            if document.step is not None and document.step.value == "embedding":
+                self.docs.pop(document.id, None)
+            return super().update(document)
+
+    env = Env(DeletingRepo())
+    doc = env.add()
+    env.worker.run_once()
+    assert env.repo.get(doc.id) is None
+    assert env.queue.of(doc.id)[0].status == "done"
+    assert env.chunks.chunks == {} and env.outcomes() == []
+
+
 def test_upload_tid_is_bound_for_every_save_and_restored_after() -> None:
     repo = TidRecordingRepo()
     env = Env(repo)

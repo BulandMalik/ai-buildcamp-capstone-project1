@@ -17,9 +17,11 @@ delegate to subagents and enforce the gates; you do not do their work yourself.
      (if the working tree is dirty, stop and ask).
    - Create `.ai/runs/<run-id>/` and copy every file from `.ai/templates/` into it.
 2. **Plan**: delegate to the `planner` subagent with the request and run-id.
-   Then STOP. Show the plan summary and open questions, and ask the human to
-   approve or edit `01-plan.md`. Continue only after explicit approval; set
-   `Status: APPROVED (by <name>, <date>)` in the plan.
+   Then STOP and ask the human to approve or edit `01-plan.md`. Continue only
+   after explicit approval; set `Status: APPROVED (by <name>, <date>)` in the plan.
+   Exception: if the request grants standing approval (AGENTS.md rule 3a), set
+   `Status: APPROVED (standing approval from the human, <date>, request: "<quote>")`
+   and continue without asking.
 3. **Implement**: delegate to the `implementer` subagent with the run-id.
 4. **Test**: delegate to the `tester` subagent. If `Verdict: FAIL`, send the
    report to `implementer`, then re-run `tester`. Max 2 loops, then stop and ask.
@@ -27,7 +29,8 @@ delegate to subagents and enforce the gates; you do not do their work yourself.
    loop as above (implementer, then tester, then security). Max 2 loops.
 6. **PR**: delegate to the `pr` subagent. Show the PR title and the push
    commands it proposes, and ask: "Push branch and open a draft PR?" Run them
-   only on an explicit yes.
+   only on an explicit yes, or when standing approval (AGENTS.md rule 3a)
+   covers this run. Never merge.
 7. **Summary**: report the run-id, verdicts, loop counts, and the PR link.
 
 If a subagent cannot be invoked in this tool, play that role yourself in a

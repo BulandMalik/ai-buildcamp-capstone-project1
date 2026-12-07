@@ -22,23 +22,34 @@ browser ─► frontend (React, nginx) ─► /api ─► backend: bootstrap/htt
 | `package.json` | Dependencies (React 19, react-pdf, Vite, Vitest) and scripts: `dev`, `build`, `typecheck`, `test` |
 | `package-lock.json` | Exact dependency versions; `npm ci` installs exactly these (also used by CI and the Docker build) |
 | `tsconfig.json` | TypeScript settings: strict mode, React JSX, Vite types |
-| `vite.config.ts` | Dev server (proxies `/api` to the backend, target from `frontend/.env`), React plugin, Vitest with jsdom |
+| `vite.config.ts` | Dev server (proxies `/api` to the backend, target from `frontend/.env`), React plugin, Vitest with jsdom and `src/test-setup.ts` |
 | `index.html` | The single HTML page; loads `src/main.tsx` |
-| `.env.example` | Public build settings (`VITE_APP_TITLE`, `VITE_API_BASE_URL`) and the dev proxy target. Never secrets |
+| `.env.example` | Public build settings (`VITE_APP_TITLE`, `VITE_API_BASE_URL`, `VITE_POLL_INTERVAL_MS`) and the dev proxy target. Never secrets |
 | `Dockerfile` | Two stages: builds the app with Node 22, then serves `dist/` with nginx |
 | `nginx.conf` | Serves the app, proxies `/api/` to the `api` container, turns off buffering for streamed answers (SSE), allows 100 MB uploads |
 | `.dockerignore` | Keeps `node_modules` and `dist` out of the Docker build (`.env` is included on purpose: only public `VITE_*` values) |
-| `src/main.tsx` | Entry point: mounts `<App />` into the page |
-| `src/App.tsx` | Phase 0 placeholder showing API health. **(phase 5)** becomes the shell: layout and routing only |
-| `src/api.ts` | The only way to call the backend. Adds the `app_tid` (as `X-App-Tid` and `traceparent`) to every request, builds URLs from the configured base path, and turns errors into `ApiError` with a "ref" id |
-| `src/config.ts` | Typed access to the `VITE_*` settings; components never read `import.meta.env` directly |
+| `src/main.tsx` | Entry point: mounts `<App />` into the page and loads `styles.css` |
+| `src/App.tsx` | The shell only: header (title and API status badge), the event bus provider and the three panels (library, assistant, viewer). Holds no feature state |
+| `src/config.ts` | Typed access to the `VITE_*` settings (title, API base, poll interval); the only file that reads `import.meta.env` |
 | `src/vite-env.d.ts` | TypeScript types for those `VITE_*` settings |
-| `src/App.test.tsx` | Tests the health display for "API ok" and "API down" |
-| `src/api.test.ts` | Tests app_tid format, that every request carries it, error references, and URL building |
+| `src/styles.css` | Plain CSS for the three-panel layout, answer kinds, chips, timeline and the highlight overlay |
+| `src/test-setup.ts` | Vitest setup: marks the React test environment and unmounts after each test |
+| `src/App.test.tsx` | Shell tests, plus one flow: select a document, ask, click the citation, the viewer opens that page with the box |
+| `src/architecture.test.ts` | Enforces the frontend rules in `npm test` (and so `make ai-test` and CI): no feature imports another feature, `shared/` imports no feature, only `App.tsx` imports features and only their `index.ts`, `fetch(` only in `shared/api.ts`, `import.meta.env` only in `config.ts`, no `dangerouslySetInnerHTML` |
+| `src/shared/api.ts` | The only way to call the backend. Adds the `app_tid` (as `X-App-Tid` and `traceparent`) to every request, builds URLs from the configured base path, and turns errors into `ApiError` with a "ref" id and the backend's `detail` text; `describeError` gives the text to show |
+| `src/shared/sse.ts` | `readSse(response, onEvent)`: parses a streamed `text/event-stream` body (chunk splits, CRLF, multi-line data) for the chat |
+| `src/shared/events.tsx` | The typed event bus features use to talk to each other: `citation:open`, `document:open`, `documents:selected` (replayed to late subscribers), `document:deleted`; `EventBusProvider` and `useEventBus` |
+| `src/shared/types.ts` | `BBox` (normalized `[0,1]`, top-left origin) and `ContentSource` |
+| `src/shared/ui/` | Small shared components: `Button`, `Badge`, `ErrorText` (message plus "ref ..."), `HealthBadge` (API status) |
+| `src/shared/testing.ts` | Test helpers only: JSON and SSE responses and a `fetch` mock that records calls |
+| `src/shared/*.test.ts(x)` | Tests for app_tid and errors, SSE parsing and the event bus |
+| `src/features/library/` | Documents: `api.ts` (list, upload, delete, retry), `useDocuments` (polls while any document is queued, parsing or indexing, stops when all are ready or failed), `LibraryPanel` (list, selection of up to 20 ready documents), `UploadDropzone`, `DocumentActions` (delete with confirmation, retry for failed), `stages.ts` (pure timeline: queued, parsing x/y pages, chunking, embedding, storing, ready) and `IngestionTimeline`; `index.ts` is its public surface |
+| `src/features/assistant/` | Chat: `api.ts` (`streamChat`: POST `/api/chat`, SSE `step`, `token`, `final`, `error`), `chatState.ts` (reducer and history limits), `useChat`, `ChatPanel`, `AnswerView` (one style and label per answer kind; `[n]` markers become chips; text only, never HTML), `CitationChip` (title and page, "approximate" for figure values; click emits `citation:open`) |
+| `src/features/viewer/` | PDF: `PdfPage.tsx` (the only react-pdf import; worker from the same package, `isEvalSupported: false`), `PdfViewer` (loads the file through `apiFetch`, one page with prev/next and zoom, reacts to bus events), `HighlightOverlay` and `geometry.ts` (boxes as percentages of the page, so they follow zoom) |
+| `src/features/*/*.test.ts(x)` | Tests per feature: timeline states, polling, upload, delete and retry; SSE rendering and answer kinds; overlay position at zooms 0.5, 1, 1.5, 2 (`PdfPage` stubbed) |
 
-**(phase 5)** adds `src/features/{library,assistant,viewer}/` (one folder per future
-microfrontend, never importing each other) and `src/shared/` (API client, UI
-primitives, typed event bus). See architecture section 4.4.
+Each feature is one future microfrontend (never importing another one; talking through
+`src/shared/events.tsx`). See architecture section 4.4.
 
 ---
 
@@ -84,17 +95,17 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 | File | What it does |
 |------|--------------|
 | `domain/upload.py` | Upload rules with no I/O: `check_pdf_bytes` (empty, size, `%PDF-` magic bytes), `display_filename` (basename only, safe to show), and the rejection errors (`NotAPdfError`, `FileTooLargeError`, `EncryptedPdfError`, `TooManyPagesError`, `CorruptPdfError`) |
-| `domain/models.py` | `Document` aggregate with its lifecycle (queued → parsing → indexing → ready, or failed) and the rules for each step (it also carries the upload's `created_app_tid` and `page_count`); `Element` (a parsed piece: text, table, figure); `Chunk`; `FigureDescription` (vision-model text, marked approximate) |
+| `domain/models.py` | `Document` aggregate with its lifecycle (queued → parsing → indexing → ready, or failed) and the rules for each step (it also carries the upload's `created_app_tid` and `page_count`, the `IndexingStep` while indexing (chunking, embedding, storing), the `stage` the UI shows and the `failed_stage` of a failed document); `Element` (a parsed piece: text, table, figure); `Chunk`; `FigureDescription` (vision-model text, marked approximate) |
 | `domain/parsing.py` | The pure rules that clean parser output, run in a fixed order by ingestion: `extract_metadata` (revision, document number, date, part family, manufacturer), `drop_page_furniture`, `merge_continued_tables`, `attach_footnotes` (row notes), `strip_nul`, `keep_valid`; and `remap_symbol` (Adobe Symbol font: m to µ, W to Ω, q to θ) |
 | `domain/element_json.py` | Elements, boxes and tables as JSON and back, re-validated through the domain constructors; used for the child process result and for `jsonb` columns |
 | `domain/chunking.py` | `chunk_elements()`: turns parsed elements into retrieval chunks in reading order. Prose is split on sentences with overlap; tables are split by row groups (the header repeats, continued tables keep their provenance); figures and their vision-model descriptions become chunks; each chunk carries a context header (`title \| section \| label`) that is embedded and keyword-indexed, while the quoted text stays clean |
 | `domain/retrieval.py` | `reciprocal_rank_fusion()`: merges the vector and keyword rankings into one list |
 | `application/ports.py` | Interfaces the library needs: parser, embedder, image describer, page renderer, PDF inspector, document and chunk repositories, vector index, keyword index, job queue (`ClaimedJob` carries the upload's app_tid), blob store |
-| `application/documents.py` | Registry use cases: `UploadDocument` (validate, SHA-256 dedupe, blob, row, job; cleans up after a failure; records `documents.uploads`), `ListDocuments`, `GetDocument`, `GetDocumentFile`, `DeleteDocument` |
-| `application/ingestion.py` | `ProcessNextJob`: claims one job, binds its app_tid, parses the PDF (saving page progress), cleans and stores the elements and metadata, walks the document `queued → parsing → indexing → ready`; in `indexing` it chunks the elements, embeds the chunks in batches and replaces the document's chunks and vectors (phase 3), records the parse KPIs, retries once (a parse timeout or crash is final), gives up on jobs whose worker died on every attempt, records `jobs`. `documents.error` only gets fixed user-safe messages; exception text goes to the log and `jobs.last_error` |
+| `application/documents.py` | Registry use cases: `UploadDocument` (validate, SHA-256 dedupe, blob, row, job; cleans up after a failure; records `documents.uploads`), `ListDocuments`, `GetDocument`, `GetDocumentFile`, `DeleteDocument`, `RetryDocument` (failed → queued plus a new job with the request's app_tid; stays failed if the job cannot be queued; records `documents.retries`) |
+| `application/ingestion.py` | `ProcessNextJob`: claims one job, binds its app_tid, parses the PDF (saving page progress), cleans and stores the elements and metadata, walks the document `queued → parsing → indexing → ready` (saving the indexing step before each of chunk, embed and store, and keeping the stage a failure happened in); in `indexing` it chunks the elements, embeds the chunks in batches and replaces the document's chunks and vectors (phase 3), records the parse KPIs, retries once (a parse timeout or crash is final), gives up on jobs whose worker died on every attempt, records `jobs`. `documents.error` only gets fixed user-safe messages; exception text goes to the log and `jobs.last_error` |
 | `application/embedding_check.py` | `CheckEmbeddingModel`: at startup, compares the embedding models already in the index with the configured one and logs an ERROR on a mismatch (vectors from two models cannot be compared) |
 | `application/published.py` | What other contexts may call: `SearchPassages` (hybrid search over ready documents, records search KPIs), `DocumentFiles` (path of a document's PDF) and `ListReadyDocuments` (id, title, revision and page count of ready documents; used by the assistant's catalog) |
-| `adapters/inbound/http.py` | `POST/GET/DELETE /api/documents`, `GET /api/documents/{id}` (with `metadata` and `progress`), `/file` and `/elements` (filters `page`, `kind`); maps rejections to 400/413 and unknown ids to 404 |
+| `adapters/inbound/http.py` | `POST/GET/DELETE /api/documents`, `POST /api/documents/{id}/retry` (202, 404, or 409 unless failed), `GET /api/documents/{id}` (with `metadata`, `progress`, `stage` and `failed_stage`), `/file` and `/elements` (filters `page`, `kind`); maps rejections to 400/413 and unknown ids to 404 |
 | `adapters/inbound/worker.py` | `run_worker`: polls for jobs until a stop event is set |
 | `adapters/outbound/local/blob_store.py` | `LocalBlobStore`: PDFs on disk under `documents/<id>.pdf`, atomic writes, rejects keys that escape the root |
 | `adapters/outbound/pdfium/inspector.py` | `PdfiumInspector`: page count and encryption flag; corrupt or password-protected files raise the rejection errors |
@@ -102,7 +113,7 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 | `adapters/outbound/postgres/sql.py` | `sql()`: the only way SQL reaches psycopg; prefixes the `app_tid` comment |
 | `adapters/outbound/docling/` | The parser adapter. `isolated.py`: `IsolatedParser` runs one child process per document (argv list, scrubbed environment, time limit, process-group kill, progress polling). `options.py`: settings to plain options. `codec.py`: child result as size-capped JSON. `geometry.py`: the one place Docling boxes become normalized boxes. `translate.py`: Docling document to elements (needs `docling-core` only; unit-tested). `converter.py`: runs Docling itself, a few pages at a time (child only) |
 | `adapters/outbound/postgres/elements.py` | `PgElementRepository`: replaces a document's elements in one transaction, lists them in reading order with page and kind filters |
-| `adapters/outbound/postgres/documents.py` | `PgDocumentRepository`: whole-aggregate upsert, `update` for progress that never re-creates a deleted row, lookups, delete; a duplicate SHA-256 becomes `DuplicateDocumentError` |
+| `adapters/outbound/postgres/documents.py` | `PgDocumentRepository`: whole-aggregate upsert (the indexing step and failed stage live in the `stage_progress` json, no migration), `update` for progress and steps that never re-creates a deleted row, lookups, delete; a duplicate SHA-256 becomes `DuplicateDocumentError` |
 | `adapters/outbound/postgres/job_queue.py` | `PgJobQueue`: enqueue, `FOR UPDATE SKIP LOCKED` claim (also reclaims abandoned jobs that have attempts left), `fail_abandoned` (abandoned jobs with no attempts left), complete, fail |
 | `adapters/outbound/openai_compat/embedder.py` | `OpenAICompatEmbedder`: embeds texts in batches of 64 through any OpenAI-compatible endpoint (Azure OpenAI, OpenAI, Ollama); checks the vector size; `EmbeddingError` for provider failures |
 | `adapters/outbound/pgvector/vector_index.py` | `PgVectorIndex`: the `VectorIndex` port on pgvector (ids and vectors only, HNSW cosine search with iterative scan); stores which embedding model made each vector |
@@ -171,7 +182,8 @@ Empty `__init__.py` files only mark Python packages and are not listed below.
 | `unit/library/test_document_lifecycle.py` | Allowed and forbidden document state changes |
 | `unit/library/test_upload_rules.py` | Magic bytes, size, safe display names, and the new `Document` fields |
 | `unit/library/test_upload.py` | `UploadDocument` and the other registry use cases with fakes: accepted, duplicate, race, rejections, cleanup, KPIs |
-| `unit/library/test_ingestion.py` | `ProcessNextJob`: lifecycle, app_tid binding, retry then failure, crash recovery, KPIs |
+| `unit/library/test_ingestion.py` | `ProcessNextJob`: lifecycle, app_tid binding, stage progression, failed stage, retry then failure, crash recovery, KPIs |
+| `unit/library/test_retry.py` | `RetryDocument`: failed to queued with a new job and the request's app_tid, 404, not retryable, enqueue failure, KPI |
 | `unit/library/test_ingestion_parsing.py` | What the worker does with the parser: stored elements and metadata, progress, timeouts and crashes, deletion mid-parse, KPIs |
 | `unit/library/test_parsing_rules.py` | The pure parsing rules on synthetic elements |
 | `unit/library/test_docling_support.py`, `test_docling_translate.py`, `test_isolated_parser.py` | Geometry, options, the JSON codec; Docling document to elements (docling-core only); the child process wrapper against scripted children, and the child entry point |

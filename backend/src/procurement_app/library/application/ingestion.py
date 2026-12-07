@@ -40,6 +40,7 @@ from procurement_app.library.domain.models import (
     DocumentStatus,
     Element,
     IllegalTransitionError,
+    IndexingStep,
     ParsedDocument,
 )
 from procurement_app.library.domain.parsing import (
@@ -174,16 +175,18 @@ class ProcessNextJob:
                 parsed.page_count,
             )
         document = self._save(document.start_indexing(parsed.page_count, metadata))
-        self._index(document, metadata, elements)
+        document = self._index(document, metadata, elements)
         self._save(document.mark_ready())
 
     def _index(
         self, document: Document, metadata: DocumentMetadata, elements: list[Element]
-    ) -> None:
-        """Chunk, embed and store. No elements means no chunks: the old ones are cleared and
-        the embedder is not called. Raises DocumentGoneError when the document is deleted
-        meanwhile (the chunk and vector rows reference it)."""
+    ) -> Document:
+        """Chunk, embed and store, saving the step before each so the UI can show it. No
+        elements means no chunks: the old ones are cleared and the embedder is not called.
+        Raises DocumentGoneError when the document is deleted meanwhile (the chunk and
+        vector rows reference it)."""
         title = document.display_title
+        document = self._report_step(document, IndexingStep.CHUNKING)
         with measured(self._t, kpis.INGEST_STAGE_RUNS, kpis.INGEST_STAGE_DURATION, stage="chunk"):
             chunks = chunk_elements(
                 document.id,
@@ -192,6 +195,7 @@ class ProcessNextJob:
                 max_chars=self._chunk_max_chars,
                 overlap_chars=self._chunk_overlap_chars,
             )
+        document = self._report_step(document, IndexingStep.EMBEDDING)
         with measured(self._t, kpis.INGEST_STAGE_RUNS, kpis.INGEST_STAGE_DURATION, stage="embed"):
             vectors = self._embedder.embed_documents([c.embed_text for c in chunks])
         gone = False
@@ -199,6 +203,7 @@ class ProcessNextJob:
             self._t, kpis.INGEST_STAGE_RUNS, kpis.INGEST_STAGE_DURATION, stage="index"
         ) as m:
             try:
+                document = self._report_step(document, IndexingStep.STORING)
                 self._chunks.replace(document.id, chunks)
                 self._vectors.upsert(
                     document.id, [c.id for c in chunks], vectors, self._embedder.model_name
@@ -209,6 +214,14 @@ class ProcessNextJob:
         if gone:
             raise DocumentGoneError(str(document.id))
         logger.info("document %s: indexed %d chunks", document.id, len(chunks))
+        return document
+
+    def _report_step(self, document: Document, step: IndexingStep) -> Document:
+        """Save the step with `update`, which never re-creates a row deleted meanwhile."""
+        document = document.report_step(step)
+        if not self._documents.update(document):
+            raise DocumentGoneError(str(document.id))
+        return document
 
     def _parse(self, document: Document) -> ParsedDocument:
         """Run the parser with progress saved to the document. Raises DocumentGoneError when
@@ -281,7 +294,9 @@ class ProcessNextJob:
         if current is None:  # deleted while it was running
             self._queue.complete(job.job_id)
             return
-        failed = _restart(current).mark_failed(user_message(exc))
+        if current.status in (DocumentStatus.READY, DocumentStatus.FAILED):
+            current = current.requeue()
+        failed = current.mark_failed(user_message(exc))  # keeps the stage it failed in
         self._documents.save(failed.requeue() if retry else failed)
         self._queue.fail(job.job_id, detail, retry=retry)
         self._t.count(
