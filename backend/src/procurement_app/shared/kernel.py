@@ -1,4 +1,5 @@
-"""Shared kernel value objects: page geometry and the Passage exchanged between contexts."""
+"""Shared kernel: page geometry, the Passage exchanged between contexts, and the error
+types that cross a context boundary (Library raises them, Diagram and the HTTP layers map them)."""
 
 from __future__ import annotations
 
@@ -17,6 +18,18 @@ class ContentSource(StrEnum):
 
 class InvalidBBoxError(ValueError):
     """Raised when a bounding box is outside [0, 1] or has no area."""
+
+
+class DocumentNotFoundError(LookupError):
+    """No document with this id (also raised for a document deleted meanwhile)."""
+
+
+class DocumentNotReadyError(RuntimeError):
+    """The document exists but is not searchable yet (still processing, or failed)."""
+
+
+class PageOutOfRangeError(ValueError):
+    """The requested page is not within 1..page_count of the PDF."""
 
 
 @dataclass(frozen=True, slots=True)

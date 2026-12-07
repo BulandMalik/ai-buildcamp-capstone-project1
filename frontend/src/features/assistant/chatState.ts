@@ -1,9 +1,15 @@
 // The chat as a reducer: easy to test without a stream or a component.
+import type { SelectedRegion } from "../../shared/types";
 import type { ChatTurn, FinalAnswer } from "./api";
+
+/** The region a question was sent with (diagram mode); the box itself is not kept. */
+export type TurnRegion = { documentId: string; page: number; label?: string };
 
 export type Turn = {
   id: number;
   question: string;
+  /** Set when the question was sent in diagram mode with a selected region. */
+  region: TurnRegion | null;
   steps: string[];
   /** Tokens received so far; replaced by `final.text` when the final answer arrives. */
   draft: string;
@@ -14,7 +20,7 @@ export type Turn = {
 export type ChatState = { turns: Turn[]; streaming: boolean; nextId: number };
 
 export type Action =
-  | { type: "ask"; question: string }
+  | { type: "ask"; question: string; region?: SelectedRegion | null }
   | { type: "step"; step: string }
   | { type: "token"; text: string }
   | { type: "final"; answer: FinalAnswer }
@@ -39,7 +45,17 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
       return {
         turns: [
           ...state.turns,
-          { id: state.nextId, question: action.question, steps: [], draft: "", final: null, error: null },
+          {
+            id: state.nextId,
+            question: action.question,
+            region: action.region
+              ? { documentId: action.region.documentId, page: action.region.page, label: action.region.label }
+              : null,
+            steps: [],
+            draft: "",
+            final: null,
+            error: null,
+          },
         ],
         streaming: true,
         nextId: state.nextId + 1,

@@ -36,7 +36,14 @@ export function AnswerView({ turn, titles }: { turn: Turn; titles: ReadonlyMap<s
   const waiting = !final && !turn.error;
   return (
     <article className="turn">
-      <p className="question">{turn.question}</p>
+      <p className="question">
+        {turn.question}
+        {turn.region && (
+          <span className="turn-region" title={`Asked about a selected region of ${titleOf(turn.region.documentId)}`}>
+            Diagram region · p.{turn.region.page}
+          </span>
+        )}
+      </p>
       {waiting && turn.steps.length > 0 && (
         <ol className="steps" aria-label="Progress">
           {turn.steps.map((step, i) => (

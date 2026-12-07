@@ -1,7 +1,7 @@
 // A small typed event bus: the only way features talk to each other (besides routes).
 // Features import this module, never each other (checked by src/architecture.test.ts).
 import { createContext, createElement, useContext, useMemo, type ReactNode } from "react";
-import type { BBox, ContentSource } from "./types";
+import type { BBox, ContentSource, SelectedRegion } from "./types";
 
 export type DocumentRef = { id: string; title: string };
 
@@ -15,6 +15,10 @@ export type EventMap = {
   "documents:selected": { documents: DocumentRef[] };
   /** A document was deleted. */
   "document:deleted": { documentId: string };
+  /** Diagram mode was switched on or off (state; replayed to late subscribers). */
+  "diagram:mode": { enabled: boolean };
+  /** The region selected in the viewer changed; `null` clears it (state; replayed). */
+  "region:selected": { region: SelectedRegion | null };
 };
 
 type Handler<K extends keyof EventMap> = (payload: EventMap[K]) => void;
@@ -26,7 +30,11 @@ export type EventBus = {
 };
 
 // State events: a subscriber that arrives after the last emit still gets the current value.
-const REPLAYED: ReadonlySet<keyof EventMap> = new Set(["documents:selected"]);
+const REPLAYED: ReadonlySet<keyof EventMap> = new Set([
+  "documents:selected",
+  "diagram:mode",
+  "region:selected",
+]);
 
 export function createEventBus(): EventBus {
   const handlers = new Map<keyof EventMap, Set<(payload: never) => void>>();

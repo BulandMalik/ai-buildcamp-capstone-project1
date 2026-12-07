@@ -50,6 +50,7 @@ dependencies = [
   # Tracing and eval experiments, sent only to the self-hosted Langfuse when enabled.
   "langfuse>=5.2",
   "pyyaml>=6.0",
+  "pillow>=11.0",
 ]
 
 [project.optional-dependencies]

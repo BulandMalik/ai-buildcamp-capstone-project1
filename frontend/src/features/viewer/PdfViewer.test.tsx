@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useEffect, type ReactNode } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { APP_TID_HEADER } from "../../shared/api";
@@ -201,4 +201,238 @@ test("a file that cannot be loaded shows the error with its ref", async () => {
   expect(alert.textContent).toContain("the stored file is missing");
   expect(alert.textContent).toMatch(/ref [0-9a-f]{32}/);
   expect(screen.queryByTestId("pdf-page")).toBeNull();
+});
+
+// ---- Diagram mode (AC6)
+
+const DOC = "doc-a";
+const LAYER_RECT = { left: 0, top: 0, width: 1000, height: 2000, right: 1000, bottom: 2000, x: 0, y: 0, toJSON: () => ({}) };
+const PNG_B64 = "iVBORw0KGgo=";
+
+type Region = { documentId: string; page: number; bbox: BBox; label?: string } | null;
+
+function diagramFetch(over: { elements?: unknown; ask?: () => Response } = {}) {
+  const elements = over.elements ?? [
+    { id: "e1", kind: "figure", provenance: [{ page: 3, bbox: [0.1, 0.2, 0.6, 0.45] }, { page: 4, bbox: [0, 0, 0.1, 0.1] }] },
+    { id: "e2", kind: "table", provenance: [{ page: 3, bbox: [0.1, 0.5, 0.9, 0.7] }] },
+  ];
+  return mockFetch((call) => {
+    if (call.url.includes("/elements")) return jsonResponse(elements);
+    if (call.url.endsWith("/regions/ask")) {
+      return (
+        over.ask?.() ??
+        jsonResponse({
+          document_id: DOC,
+          page: 3,
+          bbox: [0.1, 0.2, 0.5, 0.6],
+          answer: "CLK is pin 6.",
+          crop_png_base64: PNG_B64,
+          region_text: "CLK 6",
+          source: "vision_model",
+        })
+      );
+    }
+    return bytes();
+  });
+}
+
+/** Opens page 3, switches diagram mode on and records every region the viewer announces. */
+async function diagramViewer() {
+  const bus = renderViewer();
+  const regions: Region[] = [];
+  bus.on("region:selected", ({ region }) => regions.push(region));
+  await cite(bus, { page: 3 });
+  await screen.findByTestId("pdf-page");
+  fireEvent.click(screen.getByRole("button", { name: "Diagram mode" }));
+  return { bus, layer: await currentLayer(), regions };
+}
+
+/** The page layer is sized by CSS in a browser; jsdom has no layout, so give it 1000 x 2000. */
+async function currentLayer(): Promise<HTMLElement> {
+  const layer = await screen.findByTestId("region-layer");
+  vi.spyOn(layer, "getBoundingClientRect").mockReturnValue(LAYER_RECT as DOMRect);
+  return layer;
+}
+
+const drag = (layer: HTMLElement, from: [number, number], to: [number, number]) => {
+  fireEvent.pointerDown(layer, { clientX: from[0], clientY: from[1], button: 0, buttons: 1, pointerId: 1 });
+  fireEvent.pointerMove(layer, { clientX: to[0], clientY: to[1], buttons: 1, pointerId: 1 });
+  fireEvent.pointerUp(layer, { clientX: to[0], clientY: to[1], button: 0, pointerId: 1 });
+};
+
+test("the diagram mode toggle shows and hides the selection layer and tells the bus", async () => {
+  diagramFetch();
+  const bus = renderViewer();
+  const modes: boolean[] = [];
+  bus.on("diagram:mode", ({ enabled }) => modes.push(enabled));
+  await cite(bus);
+  await screen.findByTestId("pdf-page");
+  const toggle = screen.getByRole("button", { name: "Diagram mode" });
+  expect(toggle.getAttribute("aria-pressed")).toBe("false");
+  expect(screen.queryByTestId("region-layer")).toBeNull();
+
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByTestId("region-layer")).toBeTruthy();
+  expect(screen.getByText(/Drag a box over a figure/)).toBeTruthy();
+
+  fireEvent.click(toggle);
+  expect(screen.queryByTestId("region-layer")).toBeNull();
+  expect(modes).toEqual([true, false]);
+});
+
+test("the toggle follows diagram:mode events from other features", async () => {
+  diagramFetch();
+  const bus = renderViewer();
+  await cite(bus);
+  await screen.findByTestId("pdf-page");
+  act(() => bus.emit("diagram:mode", { enabled: true }));
+  expect(screen.getByRole("button", { name: "Diagram mode" }).getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByTestId("region-layer")).toBeTruthy();
+});
+
+test("dragging a rectangle selects that region of the page, in either direction", async () => {
+  diagramFetch();
+  const { layer, regions } = await diagramViewer();
+  drag(layer, [100, 400], [500, 1200]);
+  expect(regions.at(-1)).toEqual({ documentId: DOC, page: 3, bbox: [0.1, 0.2, 0.5, 0.6], label: undefined });
+  const outline = screen.getByTestId("region-selected");
+  expect(outline.style.left).toBe("10%");
+  expect(outline.style.width).toBe("40%");
+  expect(screen.getByLabelText("Selected region")).toBeTruthy();
+
+  drag(layer, [800, 1800], [600, 1000]); // bottom-right to up-left
+  expect(regions.at(-1)?.bbox).toEqual([0.6, 0.5, 0.8, 0.9]);
+});
+
+test("an accidental click or a sliver is not a region", async () => {
+  diagramFetch();
+  const { layer, regions } = await diagramViewer();
+  drag(layer, [100, 400], [105, 405]);
+  drag(layer, [100, 400], [100, 1200]);
+  expect(regions).toEqual([]);
+  expect(screen.queryByLabelText("Selected region")).toBeNull();
+});
+
+test("detected figures and tables of the page are loaded and clicking one snaps to its box", async () => {
+  const { calls } = diagramFetch();
+  const { regions } = await diagramViewer();
+  const figure = await screen.findByRole("button", { name: "Select figure" });
+  expect(screen.getByRole("button", { name: "Select table" })).toBeTruthy();
+  expect(screen.getAllByRole("button", { name: /^Select (figure|table)$/ })).toHaveLength(2); // page 4 box skipped
+  const elements = calls.find((c) => c.url.includes("/elements"))!;
+  expect(elements.url).toBe("/api/documents/doc-a/elements?page=3&kind=figure,table");
+  expect(elements.headers.get(APP_TID_HEADER)).toMatch(/^[0-9a-f]{32}$/);
+
+  fireEvent.click(figure);
+  expect(regions.at(-1)).toEqual({ documentId: DOC, page: 3, bbox: [0.1, 0.2, 0.6, 0.45], label: "Figure" });
+  expect(screen.getByText("Figure on page 3")).toBeTruthy();
+});
+
+test("a page without detected figures still allows drag-select", async () => {
+  diagramFetch({ elements: [] });
+  const { layer, regions } = await diagramViewer();
+  await waitFor(() => expect(screen.queryAllByRole("button", { name: /^Select (figure|table)$/ })).toHaveLength(0));
+  drag(layer, [100, 400], [500, 1200]);
+  expect(regions).toHaveLength(1);
+});
+
+test("asking about the region posts page, box and question and shows the exact crop with the verify label", async () => {
+  const { calls } = diagramFetch();
+  const { layer } = await diagramViewer();
+  drag(layer, [100, 400], [500, 1200]);
+
+  fireEvent.change(screen.getByLabelText("Region question"), { target: { value: "which pin is CLK?" } });
+  fireEvent.click(screen.getByRole("button", { name: "Ask region" }));
+
+  const answer = await screen.findByLabelText("Region answer");
+  const post = calls.find((c) => c.url.endsWith("/regions/ask"))!;
+  expect(post.method).toBe("POST");
+  expect(post.url).toBe("/api/documents/doc-a/regions/ask");
+  expect(post.headers.get(APP_TID_HEADER)).toMatch(/^[0-9a-f]{32}$/);
+  expect(JSON.parse(post.init.body as string)).toEqual({ page: 3, bbox: [0.1, 0.2, 0.5, 0.6], question: "which pin is CLK?" });
+  const img = answer.querySelector("img")!;
+  expect(img.getAttribute("src")).toBe(`data:image/png;base64,${PNG_B64}`);
+  expect(within(answer).getByText("Vision model reading — verify against the figure")).toBeTruthy();
+  expect(within(answer).getByText("CLK is pin 6.")).toBeTruthy();
+});
+
+test("the region answer is plain text, never HTML", async () => {
+  diagramFetch({
+    ask: () =>
+      jsonResponse({ answer: '<img src=x onerror="window.pwned=1"><script>window.pwned=2</script>', crop_png_base64: PNG_B64, region_text: "" }),
+  });
+  const { layer } = await diagramViewer();
+  drag(layer, [100, 400], [500, 1200]);
+  fireEvent.change(screen.getByLabelText("Region question"), { target: { value: "q" } });
+  fireEvent.click(screen.getByRole("button", { name: "Ask region" }));
+  const answer = await screen.findByLabelText("Region answer");
+  expect(answer.textContent).toContain("<img src=x");
+  expect(answer.querySelectorAll("img")).toHaveLength(1); // only the crop
+  expect(document.querySelector("script")).toBeNull();
+});
+
+test("a failed region question shows the error with its ref and allows asking again", async () => {
+  let calls = 0;
+  diagramFetch({
+    ask: () =>
+      ++calls === 1
+        ? jsonResponse({ detail: "The vision model could not answer right now." }, 503)
+        : jsonResponse({ answer: "CLK is pin 6.", crop_png_base64: PNG_B64, region_text: "" }),
+  });
+  const { layer } = await diagramViewer();
+  drag(layer, [100, 400], [500, 1200]);
+  fireEvent.change(screen.getByLabelText("Region question"), { target: { value: "q" } });
+  fireEvent.click(screen.getByRole("button", { name: "Ask region" }));
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("The vision model could not answer right now.");
+  expect(alert.textContent).toMatch(/ref [0-9a-f]{32}/);
+  fireEvent.click(screen.getByRole("button", { name: "Ask region" }));
+  await screen.findByLabelText("Region answer");
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("a blank region question is not sent", async () => {
+  const { calls } = diagramFetch();
+  const { layer } = await diagramViewer();
+  drag(layer, [100, 400], [500, 1200]);
+  fireEvent.change(screen.getByLabelText("Region question"), { target: { value: "   " } });
+  expect((screen.getByRole("button", { name: "Ask region" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(calls.some((c) => c.url.endsWith("/regions/ask"))).toBe(false);
+});
+
+test("Clear selection, a page change, closing diagram mode and deleting the document all clear the region", async () => {
+  diagramFetch();
+  const { bus, layer, regions } = await diagramViewer();
+
+  drag(layer, [100, 400], [500, 1200]);
+  fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
+  expect(regions.at(-1)).toBeNull();
+  expect(screen.queryByLabelText("Selected region")).toBeNull();
+
+  drag(layer, [100, 400], [500, 1200]);
+  fireEvent.click(screen.getByLabelText("Next page"));
+  expect(regions.at(-1)).toBeNull();
+  expect(screen.queryByLabelText("Selected region")).toBeNull();
+
+  drag(await currentLayer(), [100, 400], [500, 1200]);
+  expect(regions.at(-1)).not.toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Diagram mode" }));
+  expect(regions.at(-1)).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "Diagram mode" }));
+  drag(await currentLayer(), [100, 400], [500, 1200]);
+  expect(regions.at(-1)).not.toBeNull();
+  act(() => bus.emit("document:deleted", { documentId: DOC }));
+  expect(regions.at(-1)).toBeNull();
+});
+
+test("a region cleared elsewhere (the chat pill) disappears from the viewer", async () => {
+  diagramFetch();
+  const { bus, layer } = await diagramViewer();
+  drag(layer, [100, 400], [500, 1200]);
+  expect(screen.getByLabelText("Selected region")).toBeTruthy();
+  act(() => bus.emit("region:selected", { region: null }));
+  expect(screen.queryByLabelText("Selected region")).toBeNull();
+  expect(screen.queryByTestId("region-selected")).toBeNull();
 });

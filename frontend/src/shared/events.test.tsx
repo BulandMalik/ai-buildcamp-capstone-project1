@@ -59,3 +59,21 @@ test("useEventBus needs a provider and shares one bus below it", () => {
   );
   expect(seen.at(-1)).toBe(bus);
 });
+
+test("diagram mode and the selected region are state events: replayed to a late subscriber", () => {
+  const bus = createEventBus();
+  const region = { documentId: "a", page: 2, bbox: [0.1, 0.1, 0.5, 0.5] as [number, number, number, number] };
+  bus.emit("diagram:mode", { enabled: true });
+  bus.emit("region:selected", { region });
+  const mode = vi.fn();
+  const selected = vi.fn();
+  bus.on("diagram:mode", mode);
+  bus.on("region:selected", selected);
+  expect(mode).toHaveBeenCalledWith({ enabled: true });
+  expect(selected).toHaveBeenCalledWith({ region });
+
+  bus.emit("region:selected", { region: null });
+  const later = vi.fn();
+  bus.on("region:selected", later);
+  expect(later).toHaveBeenCalledWith({ region: null });
+});

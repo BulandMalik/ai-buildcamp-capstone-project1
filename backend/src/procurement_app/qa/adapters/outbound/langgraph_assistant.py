@@ -42,6 +42,11 @@ from procurement_app.qa.application.ports import (
     TokenEvent,
 )
 from procurement_app.qa.application.prompts import SYSTEM_PROMPT, format_sources
+from procurement_app.qa.application.regions import (
+    REGION_UNAVAILABLE,
+    region_passage,
+    region_unavailable_note,
+)
 from procurement_app.qa.domain.models import (
     Answer,
     AnswerKind,
@@ -51,7 +56,7 @@ from procurement_app.qa.domain.models import (
 )
 from procurement_app.qa.domain.scope import NOT_FOUND_MESSAGE, ScopeDecision
 from procurement_app.shared import kpis
-from procurement_app.shared.kernel import ContentSource, Passage, Provenance
+from procurement_app.shared.kernel import Passage
 from procurement_app.shared.telemetry import (
     NoopTelemetry,
     Telemetry,
@@ -313,15 +318,11 @@ class LangGraphAssistant:
         if call["name"] == "ask_about_selected_region" and request.region and self._regions:
             region = request.region
             question = str(args.get("question", "")).strip()[:500] or request.question
-            text = self._regions.answer(region.document_id, region.page, region.bbox, question)
-            passage = Passage(
-                document_id=region.document_id,
-                text=text,
-                provenance=(Provenance(page=region.page, bbox=region.bbox),),
-                section_path=("Selected region",),
-                score=1.0,
-                source=ContentSource.VISION_MODEL,
-            )
+            try:
+                text = self._regions.answer(region.document_id, region.page, region.bbox, question)
+            except REGION_UNAVAILABLE as exc:
+                return region_unavailable_note(exc), []
+            passage = region_passage(region, text)
             return format_sources([passage], first_number), [passage]
         return f"Unknown tool {call['name']!r}. Available: search_datasheets, list_documents.", []
 

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "./App";
@@ -77,4 +77,53 @@ test("select a document, ask, click the citation: the viewer opens that page wit
   expect(page.querySelectorAll("[data-highlight]")).toHaveLength(1);
   expect(calls.some((c) => c.url === `/api/documents/${DOC.id}/file`)).toBe(true);
   expect(JSON.parse(calls.find((c) => c.url === "/api/chat")!.init.body as string).document_ids).toEqual([DOC.id]);
+});
+
+test("diagram mode end to end: pick a figure, ask in chat, the cited region highlights in the viewer", async () => {
+  const bbox = [0.1, 0.2, 0.6, 0.45];
+  const { calls } = mockFetch((call) => {
+    if (call.url === "/api/health") return jsonResponse({ status: "ok", version: "0.1.0" });
+    if (call.url === "/api/documents") return jsonResponse([DOC]);
+    if (call.url.includes("/elements")) {
+      return jsonResponse([{ id: "e1", kind: "figure", label: null, text: "", provenance: [{ page: 1, bbox }] }]);
+    }
+    if (call.url === "/api/chat") {
+      return sseResponse([
+        frame("final", {
+          kind: "cited",
+          text: "CLK is pin 6 [1] (approximate).",
+          citations: [{ marker: 1, document_id: DOC.id, page: 1, bboxes: [bbox], source: "vision_model", snippet: "CLK 6" }],
+          sources: [],
+        }),
+      ]);
+    }
+    return new Response(new Blob(["%PDF-1.7"]));
+  });
+  render(<App />);
+  const chat = within(await screen.findByRole("region", { name: "Assistant" }));
+  const viewer = within(screen.getByRole("region", { name: "PDF viewer" }));
+
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Search ESD5581" }));
+  fireEvent.click(screen.getByRole("button", { name: "ESD5581" }));
+  await screen.findByTestId("pdf-page");
+
+  fireEvent.click(chat.getByRole("button", { name: "Diagram mode" })); // the viewer follows the chat
+  expect(viewer.getByRole("button", { name: "Diagram mode" }).getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(await viewer.findByRole("button", { name: "Select figure" }));
+  expect(chat.getByLabelText("Active region").textContent).toContain("Region: ESD5581, page 1 (figure)");
+
+  fireEvent.change(chat.getByLabelText("Question"), { target: { value: "which pin is CLK?" } });
+  fireEvent.click(chat.getByRole("button", { name: "Ask" }));
+  const marker = await chat.findByRole("button", { name: "Citation 1: ESD5581, page 1 (approximate)" });
+
+  const body = JSON.parse(calls.find((c) => c.url === "/api/chat")!.init.body as string);
+  expect(body.region).toEqual({ document_id: DOC.id, page: 1, bbox });
+  expect(body.document_ids).toEqual([DOC.id]);
+
+  fireEvent.click(chat.getByRole("button", { name: "Clear region" }));
+  expect(viewer.queryByTestId("region-selected")).toBeNull();
+  await act(async () => fireEvent.click(marker));
+  const page = await screen.findByTestId("pdf-page");
+  expect(page.querySelectorAll("[data-highlight]")).toHaveLength(1);
+  expect(viewer.getByText(/Approximate/)).toBeTruthy();
 });
