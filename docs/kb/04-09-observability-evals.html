@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.9 · Observability, KPIs &amp; evals — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Features › 4.9</div>
+<h1>4.9 · Observability, KPIs &amp; evals</h1>
+<p class="lede">One id — the <strong>app_tid</strong>, a 32-hex W3C trace id — follows a user action from the browser through HTTP, the job row, the worker, every SQL statement and the Langfuse trace. KPIs go through an injected <code>Telemetry</code> port and a fixed catalog; today they are exported as JSON log lines. <code>make eval</code> replays golden question sets against a running API and scores answers, citations and scope.</p>
+<div class="toc"></div>
+
+<h2 id="design">Overall design</h2>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  B["Browser apiFetch<br/>X-App-Tid + traceparent"] --> MW["HTTP middleware<br/>(bootstrap/http.py)<br/>app_tid_from_headers, bind_app_tid"]
+  MW --> UC["Use cases<br/>measured(...) to Telemetry"]
+  UC --> SQL["sql() prefixes<br/>/* app_tid=... */"]
+  UC --> JOB[("jobs.app_tid")]
+  JOB --> WK["Worker<br/>bind_app_tid(job.app_tid)"]
+  WK --> CH["parse_child --app-tid"]
+  UC --> LF["Langfuse trace<br/>trace id = app_tid"]
+  UC --> LOG["JSON logs<br/>app_tid stamped on every record"]
+  UC --> KPI["procurement.kpi logger<br/>JsonLogTelemetry"]
+</pre>
+<figcaption>Figure 4.9a — Where the app_tid travels.</figcaption>
+</figure>
+<figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant OP as Operator
+  participant R as evaluation/runner.py
+  participant API as Running API
+  participant S as scoring.py
+  participant LF as Langfuse (optional)
+  OP->>R: make eval ARGS="--api URL --set NAME"
+  R->>R: load_sets(docs/eval/*.yaml)
+  R->>API: upload missing fixture PDFs, wait for ready
+  loop every case
+    R->>API: POST /api/chat with a fresh app_tid
+    API-->>R: SSE final {kind, text, citations, sources}
+    R->>S: score_case(case, observed)
+  end
+  R-->>OP: table per set
+  R->>LF: datasets, experiment run, scores on each trace (if enabled)
+</pre>
+<figcaption>Figure 4.9b — Eval run.</figcaption>
+</figure>
+
+<h2 id="data-model">Data model</h2>
+<div class="table-wrap"><table>
+<tr><th>Where</th><th>What</th></tr>
+<tr><td><code>documents.created_app_tid</code>, <code>jobs.app_tid</code></td><td><code>char(32)</code>; the upload's id, re-bound by the worker</td></tr>
+<tr><td>JSON log record</td><td><code>ts</code>, <code>level</code>, <code>logger</code>, <code>msg</code>, <code>app_tid</code>, <code>exc</code> (traceback text) when present (<code>JsonFormatter</code>)</td></tr>
+<tr><td>KPI log record</td><td>logger <code>procurement.kpi</code>; fields <code>event: "kpi"</code>, <code>kpi</code>, <code>kind</code>, <code>unit</code>, <code>value</code>, <code>labels</code>, <code>app_tid</code> (on the line, never in labels)</td></tr>
+<tr><td>KPI catalog (<code>shared/kpis.py</code>)</td><td>Prefix <code>procurement.</code>: <code>http.requests</code>, <code>http.duration</code>, <code>documents.uploads</code>, <code>documents.retries</code>, <code>ingestion.stage.runs</code>, <code>ingestion.stage.duration</code>, <code>ingestion.pages</code>, <code>ingestion.elements</code>, <code>ingestion.figures</code> (never recorded, C-3), <code>jobs</code>, <code>model.calls</code>, <code>model.duration</code>, <code>model.tokens</code>, <code>retrieval.searches</code>, <code>retrieval.duration</code>, <code>vector_index.ops</code>, <code>assistant.questions</code>, <code>assistant.duration</code>, <code>assistant.scope</code>, <code>assistant.tool_calls</code>, <code>assistant.citation_gate</code>, <code>diagram.questions</code> — full list in <a href="08-reference.html#kpis">8 · KPIs</a></td></tr>
+<tr><td>Golden sets (<code>docs/eval/golden-*.yaml</code>)</td><td>Five sets: two single-datasheet sets, cross-document, scope, and one tied to a private fixture. Each case (<code>EvalCase</code>): <code>id</code>, <code>question</code>, <code>documents</code>, <code>expect</code>, <code>reject</code>, <code>pages</code>, <code>cite_documents</code>, <code>expect_not_found</code>, <code>expect_refusal</code>, <code>figure</code>, <code>tests</code></td></tr>
+<tr><td>Scores</td><td><code>answer_match</code>, <code>reject_hit</code>, <code>citation_page</code>, <code>citation_documents</code>, <code>retrieval_hit</code>, <code>not_found</code>, <code>scope</code></td></tr>
+</table></div>
+
+<h2 id="implementation">Implementation pattern &amp; details</h2>
+<ol class="steps">
+<li><strong>Accepting an id</strong> (<code>shared/telemetry.py</code>): <code>app_tid_from_headers</code> takes <code>X-App-Tid</code> if it matches <code>^[0-9a-f]{32}$</code>, else the trace id of a valid <code>traceparent</code>, else a new one. Bound in a <code>ContextVar</code> by <code>bind_app_tid</code>.</li>
+<li><strong>Middleware order</strong> (<code>bootstrap/http.py</code>): TrustedHost (400 for unknown hosts; localhost always allowed) → cross-site check using <code>Sec-Fetch-Site</code>/<code>Origin</code> (403 "requests from other websites are not allowed" for unsafe methods, before the body is read) → app_tid binding + <code>http.requests</code>/<code>http.duration</code> with route template labels.</li>
+<li><strong>KPIs</strong>: code calls <code>measured(telemetry, RUNS, DURATION, **labels)</code>; outcome defaults to <code>error</code> on exception. <code>check_labels</code> rejects labels not in the catalog (<code>UnknownLabelError</code>) so ids or text cannot leak into metric labels.</li>
+<li><strong>SQL comments</strong>: every statement goes through <code>sql()</code>, which prefixes <code>sql_comment()</code>; <code>test_sql_comment_usage.py</code> enforces it (24 checks).</li>
+<li><strong>Langfuse</strong>: only in <code>bootstrap/observability.py</code> and qa outbound adapters; <code>mask=redact_secrets</code> replaces <code>sk-…</code>, <code>pk-lf-…</code> and <code>api_key|password|secret = …</code> patterns with <code>[REDACTED]</code> before export — datasheet text is not redacted. Enabled by <code>PROCUREMENT_LANGFUSE_ENABLED</code> + keys; self-hosted stack in <code>compose.observability.yml</code> (web on <code>127.0.0.1:3000</code>).</li>
+<li><strong>Evals</strong>: <code>make eval ARGS="--api http://localhost:8080/api --set &lt;name&gt;"</code>. Fixture PDFs come from <code>backend/tests/fixtures</code> (real datasheets, may be under NDA — not opened for this KB).</li>
+</ol>
+<div class="callout"><p><strong>Verified locally (2026-12-06):</strong> API log lines were JSON with an <code>app_tid</code>; KPI lines (<code>procurement.http.requests</code>, <code>procurement.documents.uploads</code>, <code>procurement.jobs</code>) kept ids out of <code>labels</code> (the app_tid is a separate field). The worker's job processing used the upload's app_tid, but the child process's own "parsing failed" line had <code>app_tid: null</code> (<a href="07-gap-register.html#M-3">M-3</a>).</p></div>
+
+<h2 id="testing">Testing</h2>
+<div class="table-wrap"><table>
+<tr><th>Test file</th><th>Tests</th><th>Covers</th><th>Status</th></tr>
+<tr><td><code>unit/test_telemetry.py</code></td><td>17</td><td>app_tid parsing, binding, <code>measured</code>, label checks, JSON formatter</td><td rowspan="5">passed <span class="tag verified">2026-12-06</span></td></tr>
+<tr><td><code>unit/library/test_sql_comment_usage.py</code></td><td>24</td><td>All SQL through <code>sql()</code></td></tr>
+<tr><td><code>unit/test_http_and_bootstrap.py</code></td><td>17</td><td>Middleware order, cross-site 403, trusted hosts, health</td></tr>
+<tr><td><code>unit/test_observability_and_chat_model.py</code></td><td>5</td><td>Langfuse callbacks off/on, redaction</td></tr>
+<tr><td><code>unit/test_eval_runner.py</code>, <code>test_evaluation.py</code></td><td>10 + 7</td><td>Runner with a fake API, golden parsing, scorers</td></tr>
+</table></div>
+<p><strong>Not run:</strong> <code>make eval</code> (needs a model, Docling and the private fixtures) and the Langfuse stack. <strong>Recommended:</strong> a CI eval on synthetic datasheets with a recorded model (or a small local model) so retrieval and gate regressions show as score drops.</p>
+
+<h2 id="local">How to test it locally</h2>
+<ol class="steps">
+<li>Send your own id and find it in the log:
+<pre><code>TID=$(python3 -c "import secrets; print(secrets.token_hex(16))")
+curl -s -H "X-App-Tid: $TID" "$API/health"
+grep "$TID" api.log | head</code></pre></li>
+<li>KPI lines: <code>grep '"event": "kpi"' api.log | head</code>.</li>
+<li>SQL comment: with <code>log_statement=all</code> on a throwaway DB, statements start with <code>/* app_tid='…' */</code> (sqlcommenter style). <span class="tag read">from code reading</span></li>
+<li>Langfuse: <code>make up-all</code>, open <code>http://127.0.0.1:3000</code>, set the keys from <code>make secrets</code> in env files (never paste them into code or docs), ask a question, search the trace by app_tid.</li>
+</ol>
+
+<h2 id="deployment">Deployment</h2>
+<ul>
+<li><strong>Config:</strong> <code>PROCUREMENT_LOG_LEVEL</code>, <code>PROCUREMENT_LANGFUSE_ENABLED</code>, <code>PROCUREMENT_LANGFUSE_PUBLIC_KEY</code>, <code>PROCUREMENT_LANGFUSE_SECRET_KEY</code> (secret), <code>PROCUREMENT_LANGFUSE_BASE_URL</code>, <code>PROCUREMENT_LANGFUSE_ENVIRONMENT</code>.</li>
+<li><strong>Logs</strong> go to stdout; <code>make logs</code> tails all services. There is no metrics backend, dashboard or alert — KPIs exist only as log lines (<a href="07-gap-register.html#M-6">M-6</a>).</li>
+<li><strong>Images</strong> in the observability add-on use floating tags (<code>langfuse:4</code>, <code>redis:7</code>, <code>postgres:17</code>, an untagged MinIO image) (<a href="07-gap-register.html#S-2">S-2</a>).</li>
+<li><strong>Privacy:</strong> Langfuse stores prompts, retrieved datasheet text and answers. Keep it self-hosted and on localhost, and treat its volumes as confidential (<a href="07-gap-register.html#S-4">S-4</a>).</li>
+</ul>
+
+<h2 id="gaps">Gaps</h2>
+<div class="table-wrap"><table>
+<tr><th>Severity</th><th>Gap</th><th>Impact</th></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-4">S-4</a> Traces hold datasheet text; redaction targets keys only</td><td>Confidential content in a second store</td></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-7">S-7</a> Tracebacks with absolute paths in logs</td><td>Host details in logs (confirmed)</td></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-2">S-2</a> Floating image tags</td><td>Unreviewed upstream changes on rebuild</td></tr>
+<tr><td><span class="badge mai">Maintainability</span></td><td><a href="07-gap-register.html#M-3">M-3</a> Child log without app_tid</td><td>Broken correlation exactly where failures happen</td></tr>
+<tr><td><span class="badge mai">Maintainability</span></td><td><a href="07-gap-register.html#M-6">M-6</a> No metrics backend or alerting</td><td>Failures (e.g. C-1) are found by users</td></tr>
+<tr><td><span class="badge mai">Maintainability</span></td><td><a href="07-gap-register.html#M-4">M-4</a> Evals not in CI</td><td>Quality regressions are invisible</td></tr>
+</table></div>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>

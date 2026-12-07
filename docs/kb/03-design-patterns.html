@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3 · Design &amp; patterns — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Section 3</div>
+<h1>3 · Overall design &amp; patterns</h1>
+<p class="lede">Two processing patterns carry the whole system: a <strong>synchronous hexagonal request path</strong> (router → use case → ports → adapters) in the API, and an <strong>asynchronous job pipeline</strong> (Postgres queue → worker → child process) for ingestion. Both share the same rules: immutable domain objects, ports as <code>typing.Protocol</code>, one <code>app_tid</code> per user action carried everywhere, fixed user-safe error texts, and KPIs recorded only through the <code>Telemetry</code> port.</p>
+<div class="toc"></div>
+
+<h2 id="hexagon">Core pattern: hexagonal contexts with published use cases</h2>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  subgraph IN["adapters/inbound"]
+    R["FastAPI router<br/>(validates with pydantic)"]
+    W["run_worker loop"]
+  end
+  subgraph APP["application"]
+    UC["use case class<br/>ports injected in __init__"]
+    PT["ports.py<br/>typing.Protocol"]
+  end
+  subgraph DOM["domain (stdlib + shared)"]
+    AG["Document aggregate,<br/>value objects, pure rules"]
+  end
+  subgraph OUT["adapters/outbound/&lt;tech&gt;"]
+    A1["postgres/*"]
+    A2["pgvector/*"]
+    A3["openai_compat/*"]
+    A4["docling/*, pdfium/*, local/*"]
+  end
+  R --> UC
+  W --> UC
+  UC --> AG
+  UC --> PT
+  A1 -. "implements" .-> PT
+  A2 -. "implements" .-> PT
+  A3 -. "implements" .-> PT
+  A4 -. "implements" .-> PT
+  BS["bootstrap/container.py"] -- "constructs adapters,<br/>injects into use cases" --> UC
+</pre>
+<figcaption>Figure 3.1 — Layers inside one bounded context. Only <code>bootstrap</code> knows concrete classes.</figcaption>
+</figure>
+<ul>
+<li><strong>Ports are structural.</strong> A downstream context (qa, diagram) declares the port it needs; <code>bootstrap</code> passes in library's published use case (<code>library/application/published.py</code>). No context imports another; <code>tests/architecture/test_context_contracts.py</code> proves the shapes match.</li>
+<li><strong>Aggregate rules.</strong> <code>Document</code> is a frozen dataclass; status changes only via <code>start_parsing</code>, <code>start_indexing</code>, <code>mark_ready</code>, <code>mark_failed</code>, <code>requeue</code> (plus <code>report_progress</code>/<code>report_step</code> which do not change status). Illegal moves raise <code>IllegalTransitionError</code>. Repositories <code>save()</code> the whole aggregate.</li>
+<li><strong>Value objects validate themselves</strong>: <code>BBox</code> (in [0,1], positive area), <code>Provenance</code> (page ≥ 1), <code>RegionQuestion</code>, <code>SelectedRegion</code>, <code>ParseProgress</code>, <code>TableData</code>, <code>ScopeDecision</code>.</li>
+<li><strong>Fakes, not mocks.</strong> Every port has an in-memory fake in <code>backend/tests/fakes.py</code> with a static conformance line.</li>
+</ul>
+<figure class="diagram">
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> queued: register (upload)
+  queued --> parsing: start_parsing
+  parsing --> indexing: start_indexing(page_count, metadata)
+  indexing --> ready: mark_ready
+  queued --> failed: mark_failed
+  parsing --> failed: mark_failed
+  indexing --> failed: mark_failed
+  failed --> queued: requeue (retry)
+  ready --> queued: requeue (re-index, worker restart)
+</pre>
+<figcaption>Figure 3.2 — <code>Document</code> lifecycle (<code>_ALLOWED</code> in <code>library/domain/models.py</code>). While <code>indexing</code> the <code>step</code> is chunking → embedding → storing.</figcaption>
+</figure>
+
+<h2 id="request-flow">How a request travels end to end</h2>
+<figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant B as Browser (apiFetch)
+  participant N as nginx (web)
+  participant M as API middleware
+  participant R as Router (inbound adapter)
+  participant U as Use case
+  participant P as Outbound adapter
+  participant D as Postgres
+  B->>N: POST /api/... + X-App-Tid + traceparent
+  N->>M: proxy to api:8000
+  M->>M: TrustedHost check (400 on unknown Host)
+  M->>M: bind app_tid (header, traceparent or new)
+  M->>M: cross-site check (403 if Sec-Fetch-Site/Origin foreign)
+  M->>R: call route
+  R->>R: pydantic validation (422)
+  R->>U: execute(...)
+  U->>P: port call
+  P->>D: /* app_tid='...' */ SQL (autocommit)
+  D-->>P: rows
+  P-->>U: domain objects
+  U-->>R: result or domain exception
+  R-->>M: JSON / file / SSE, or HTTPException
+  M-->>B: response + X-App-Tid header, KPIs http.requests/http.duration logged
+</pre>
+<figcaption>Figure 3.3 — API request path. Middleware order: TrustedHost → CORS → app_tid + KPIs → cross-site guard → router.</figcaption>
+</figure>
+<h3 id="job-flow-h">Background job path</h3>
+<figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant U as UploadDocument (api)
+  participant Q as jobs table
+  participant W as run_worker / ProcessNextJob
+  participant C as parse child (Docling)
+  participant D as documents/elements/chunks
+  participant E as Embedder (provider)
+  U->>Q: INSERT job (app_tid of the upload)
+  loop every 2 s when idle
+    W->>Q: fail_abandoned(), then claim_next (FOR UPDATE SKIP LOCKED)
+  end
+  W->>W: bind_app_tid(job.app_tid)
+  W->>D: save(start_parsing)
+  W->>C: spawn with argv, scrubbed env, timeout
+  C-->>W: progress.json (pages) / result.json
+  W->>D: elements.replace, save(start_indexing + metadata)
+  W->>W: chunk_elements (pure)
+  W->>E: embed_documents (batches of 64)
+  W->>D: chunks.replace, vectors.upsert
+  W->>D: save(mark_ready)
+  W->>Q: complete(job)
+</pre>
+<figcaption>Figure 3.4 — Ingestion job path. Details on <a href="04-02-parsing-elements.html">4.2</a> and <a href="04-03-chunk-embed-index.html">4.3</a>.</figcaption>
+</figure>
+
+<h2 id="transactions">Transaction boundaries</h2>
+<p>The pool hands out <strong>autocommit</strong> connections (<code>bootstrap/container.py</code>), so every statement is its own transaction unless an adapter opens one explicitly. Use cases never see transactions; consistency comes from ordering, compensation and the <code>ready</code> gate.</p>
+<div class="table-wrap"><table>
+<tr><th>Operation</th><th>Boundary</th><th>Consequence</th></tr>
+<tr><td><code>PgDocumentRepository.save</code></td><td>One upsert statement</td><td>Whole aggregate written atomically</td></tr>
+<tr><td><code>PgElementRepository.replace</code>, <code>PgChunkRepository.replace</code></td><td><code>conn.transaction()</code>: delete then insert for one document</td><td>No half-replaced element/chunk set</td></tr>
+<tr><td><code>PgVectorIndex.upsert</code></td><td><code>conn.transaction()</code>: delete document's vectors, <code>executemany</code> insert</td><td>Idempotent per document; FK violation → <code>DocumentGoneError</code></td></tr>
+<tr><td>Chunks then vectors</td><td><strong>two</strong> transactions</td><td>Safe only because search filters on <code>ready</code>; contradicts the "one transaction" claim in <code>docs/architecture.md</code> 4.2 (<a href="07-gap-register.html#M-1">M-1</a>)</td></tr>
+<tr><td>Upload: blob put → document save → job enqueue</td><td>three separate steps with compensating deletes</td><td>A crash between save and enqueue leaves a queued document with no job (<a href="07-gap-register.html#C-2">C-2</a>)</td></tr>
+<tr><td>Migrations</td><td>One transaction per file + its <code>schema_migrations</code> row, under <code>pg_advisory_lock(7340001)</code></td><td>Two processes starting together never apply a file twice</td></tr>
+<tr><td>Vector search</td><td><code>conn.transaction()</code> so <code>SET LOCAL hnsw.iterative_scan = strict_order</code> applies (pgvector ≥ 0.8)</td><td>Selective document filters still return <code>limit</code> rows</td></tr>
+</table></div>
+
+<h2 id="retries">Retries, locking and idempotency</h2>
+<div class="table-wrap"><table>
+<tr><th>Mechanism</th><th>Where</th><th>Behaviour</th></tr>
+<tr><td>Job retry</td><td><code>ProcessNextJob._record_failure</code></td><td>Retry while <code>attempts &lt; job_max_attempts</code> (2) unless the error is final (<code>ParseTimeoutError</code>, <code>ParseFailedError</code>); document saved as failed then requeued, job back to <code>queued</code></td></tr>
+<tr><td>Abandoned jobs</td><td><code>PgJobQueue.claim_next</code> / <code>fail_abandoned</code></td><td><code>running</code> longer than <code>stale_after_s</code> (1,500 s): reclaimed while attempts remain, else failed with <code>WORKER_STOPPED</code></td></tr>
+<tr><td>Exclusive claim</td><td><code>UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED LIMIT 1)</code></td><td>Several workers never take the same job (integration-tested with two workers)</td></tr>
+<tr><td>Worker loop resilience</td><td><code>run_worker</code></td><td>Any exception from a pass is logged and the loop waits <code>poll_s</code>; SIGTERM finishes the current job</td></tr>
+<tr><td>Model call retries</td><td><code>openai.OpenAI(max_retries=3)</code>, <code>ChatOpenAI(max_retries=3)</code></td><td>SDK exponential backoff on 429/5xx; timeout 120 s</td></tr>
+<tr><td>Upload idempotency</td><td><code>UploadDocument._register</code></td><td>SHA-256 lookup; concurrent duplicate caught by <code>documents_sha256_key</code> → winner returned, own blob removed</td></tr>
+<tr><td>Ingestion idempotency</td><td><code>replace</code>/<code>upsert</code> per document</td><td>Re-running a job replaces elements, chunks, vectors; <code>_restart</code> brings a <code>parsing</code>/<code>indexing</code>/<code>ready</code>/<code>failed</code> document back to <code>queued</code> first</td></tr>
+<tr><td>Delete during processing</td><td><code>DocumentRepository.update</code> returns False / FK violations</td><td>Raises <code>DocumentGoneError</code>; the job completes quietly; the parser child is killed by the raising progress callback</td></tr>
+<tr><td>Process-wide locks</td><td><code>PDFIUM_LOCK</code>, Docling's <code>pypdfium2_lock</code></td><td>pypdfium2 is not thread-safe</td></tr>
+</table></div>
+
+<h2 id="errors">Error model</h2>
+<p>There is <strong>no numeric error-code scheme</strong>. Errors are (1) typed exceptions per layer, (2) mapped once to HTTP status + a human-readable <code>detail</code> in the inbound adapter, (3) for ingestion, a fixed user-safe text in <code>documents.error</code> with the technical detail in <code>jobs.last_error</code> and the log. The complete list is in <a href="08-reference.html#errors">Reference → errors</a>.</p>
+<div class="table-wrap"><table>
+<tr><th>Family</th><th>Raised by</th><th>Surfaced as</th></tr>
+<tr><td><code>UploadRejectedError</code> (<code>NotAPdfError</code>, <code>FileTooLargeError</code>, <code>EncryptedPdfError</code>, <code>TooManyPagesError</code>, <code>CorruptPdfError</code>)</td><td><code>domain/upload.py</code>, <code>PdfiumInspector</code></td><td>400 (413 for too large), message safe to show</td></tr>
+<tr><td><code>DocumentNotFoundError</code>, <code>DocumentNotReadyError</code>, <code>PageOutOfRangeError</code> (shared kernel)</td><td>library use cases, renderer</td><td>404, 409, 422</td></tr>
+<tr><td><code>DocumentNotRetryableError</code></td><td><code>RetryDocument</code></td><td>409</td></tr>
+<tr><td><code>VisionModelError</code></td><td>vision adapter (key-safe message, not chained)</td><td>503 on the region route; SSE <code>error</code> in chat</td></tr>
+<tr><td><code>ParseTimeoutError</code>, <code>ParseFailedError</code>, <code>OSError</code>, <code>IllegalTransitionError</code>, other</td><td>worker</td><td><code>documents.error</code> = one of six fixed texts (<code>user_message()</code>)</td></tr>
+<tr><td>Any exception in the assistant stream</td><td>providers, graph</td><td>SSE <code>event: error</code> with <code>UNAVAILABLE_MESSAGE</code>; traceback logged with app_tid</td></tr>
+<tr><td>Startup errors (<code>ValueError</code> from <code>Settings</code>, <code>UnsupportedVectorStoreError</code>, <code>UnsupportedOcrEngineError</code>, <code>FileNotFoundError</code> for missing migrations)</td><td>bootstrap</td><td>Process exits with a clear message</td></tr>
+</table></div>
+
+<h2 id="logging">Logging, tracing and KPIs</h2>
+<ul>
+<li><strong>JSON logs only</strong> (<code>bootstrap/telemetry.py</code>): fields <code>ts</code>, <code>level</code>, <code>logger</code>, <code>msg</code>, <code>app_tid</code> (stamped by a log-record factory), <code>exc</code>; never <code>print</code>. <span class="tag verified">verified locally 2026-12-06</span></li>
+<li><strong>app_tid</strong>: 32 lowercase hex (W3C trace id) created by the browser per user action, validated by the middleware, bound in a <code>ContextVar</code>, echoed in <code>X-App-Tid</code>, stored on <code>jobs.app_tid</code>, re-bound by the worker, prefixed to every SQL statement as <code>/* app_tid='…' */</code>, and used as the Langfuse trace id.</li>
+<li><strong>KPIs</strong>: only via <code>Telemetry.count/observe</code> or <code>measured(...)</code> with catalog entries from <code>shared/kpis.py</code>; undeclared labels raise <code>UnknownLabelError</code>; never ids, filenames or text in labels. Exported today as JSON log lines (<code>"event": "kpi"</code>). Catalog: <a href="08-reference.html#kpis">Reference → KPIs</a>.</li>
+<li><strong>Traces</strong>: Langfuse callback per assistant run when enabled; secrets masked by <code>redact_secrets</code>. Details: <a href="04-09-observability-evals.html">4.9</a>.</li>
+</ul>
+
+<h2 id="startup">Startup sequence</h2>
+<ol class="steps">
+<li><code>build_container()</code>: <code>Settings()</code> validates env (consent, keys, overlap, HNSW dim); adapters built; pool created <em>closed</em>; unsupported vector store / OCR engine fail here.</li>
+<li>API lifespan (or worker <code>main</code>): <code>migrate_database()</code> under the advisory lock.</li>
+<li><code>pool.open(wait=True, timeout=30)</code>.</li>
+<li><code>CheckEmbeddingModel.execute()</code>: logs ERROR if stored vectors came from another embedding model (does not stop startup).</li>
+<li>API serves; worker enters <code>run_worker</code> with SIGTERM/SIGINT handlers.</li>
+</ol>
+
+<h2 id="conventions">Coding conventions you must follow</h2>
+<ul>
+<li>Put code in the context that owns the concept; add to <code>shared/kernel.py</code> only if two contexts exchange the type.</li>
+<li>New port → Protocol in <code>application/ports.py</code>, adapter in <code>adapters/outbound/&lt;tech&gt;/</code> (one port per module), fake + conformance line in <code>tests/fakes.py</code>.</li>
+<li>Ports are synchronous; use cases receive ports via <code>__init__</code> (or dataclass fields); no module-level mutable state; no mutable defaults.</li>
+<li>Vendor SDKs only in <code>adapters/outbound/openai_compat/</code> and <code>bootstrap/</code>; LangGraph/LangChain/Langfuse only in <code>qa/adapters/outbound/</code> and <code>bootstrap/</code>.</li>
+<li>SQL only via <code>sql("…")</code> with <code>%s</code> parameters; schema only in <code>db/migrations/NNNN_*.sql</code> (forward-only, never edit a merged file).</li>
+<li>Boxes are <code>BBox</code>, normalized, top-left origin; convert once, inside the adapter.</li>
+<li>Values read by a vision model are <code>ContentSource.VISION_MODEL</code> and approximate; tables win over figures.</li>
+<li>Never weaken the scope guard or the citation gate to make an eval pass.</li>
+<li>Exceptions: specific types; no bare <code>except:</code>; user-facing texts fixed; provider error messages never echoed (keys, images).</li>
+<li>Frontend: features never import each other; talk via <code>shared/events.tsx</code>; backend only through <code>apiFetch</code>; settings only via <code>config.ts</code>.</li>
+<li>Python: type hints everywhere (mypy strict), ruff clean, coverage ≥ 80 %.</li>
+</ul>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>

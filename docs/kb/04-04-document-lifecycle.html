@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.4 · Document lifecycle, retry &amp; delete — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Features › 4.4</div>
+<h1>4.4 · Document lifecycle, retry &amp; delete</h1>
+<p class="lede">The <code>Document</code> aggregate owns its status; the job queue owns attempts. This page covers what the library shows (list, get, file), how failed documents are retried, how jobs abandoned by a dead worker are reclaimed or given up, and how delete cascades — including a delete that lands while the worker is still processing.</p>
+<div class="toc"></div>
+
+<h2 id="design">Overall design</h2>
+<figure class="diagram">
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> queued: upload (job enqueued)
+  queued --> parsing: worker claims job
+  parsing --> indexing: start_indexing
+  indexing --> ready: mark_ready
+  parsing --> failed: mark_failed
+  indexing --> failed: mark_failed
+  failed --> queued: retry (POST /retry) or automatic retry
+  ready --> queued: requeue (crash recovery only)
+  ready --> [*]: DELETE
+  failed --> [*]: DELETE
+  queued --> [*]: DELETE
+  note right of indexing
+    step: chunking, embedding, storing
+  end note
+</pre>
+<figcaption>Figure 4.4a — Document status. Any status can be deleted; a delete during parsing or indexing cancels the job.</figcaption>
+</figure>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart TB
+  subgraph inbound["library/adapters/inbound/http.py"]
+    LST["GET /api/documents"]
+    GET["GET /api/documents/{id}"]
+    FILE["GET /api/documents/{id}/file"]
+    RTY["POST /api/documents/{id}/retry"]
+    DEL["DELETE /api/documents/{id}"]
+  end
+  subgraph app["library/application/documents.py"]
+    LD["ListDocuments"]
+    GD["GetDocument"]
+    GF["GetDocumentFile"]
+    RD["RetryDocument"]
+    DD["DeleteDocument"]
+  end
+  LST --> LD
+  GET --> GD
+  FILE --> GF
+  RTY --> RD
+  DEL --> DD
+  LD --> DR[("documents")]
+  GD --> DR
+  GF --> BS["LocalBlobStore"]
+  RD --> DR
+  RD --> JQ[("jobs")]
+  DD --> DR
+  DD --> BS
+  W["ProcessNextJob<br/>(worker)"] --> JQ
+  W --> DR
+</pre>
+<figcaption>Figure 4.4b — Components. The worker side (claim, abandon, retry policy) lives in <code>ingestion.py</code>.</figcaption>
+</figure>
+
+<h2 id="data-model">Data model</h2>
+<div class="table-wrap"><table>
+<tr><th>Table</th><th>Columns</th><th>Notes</th></tr>
+<tr><td><code>documents</code></td><td><code>id</code>, <code>filename</code>, <code>sha256</code> (unique), <code>page_count</code>, <code>status</code> (CHECK: queued, parsing, indexing, ready, failed), <code>stage_progress jsonb</code>, <code>error</code>, <code>created_at</code>, <code>updated_at</code>, <code>created_app_tid</code>, plus metadata columns from 0002</td><td>Children (<code>jobs</code>, <code>elements</code>, <code>chunks</code>, <code>chunk_vectors</code>) cascade on delete.</td></tr>
+<tr><td><code>jobs</code></td><td><code>id</code>, <code>document_id</code>, <code>kind</code> ('ingest'), <code>status</code> (queued, running, done, failed), <code>attempts</code>, <code>locked_at</code>, <code>last_error</code>, <code>created_at</code>, <code>app_tid</code></td><td>Partial index on <code>created_at WHERE status='queued'</code>. A retry adds a new job row; old ones stay as history.</td></tr>
+<tr><td>blob</td><td><code>&lt;blob_dir&gt;/&lt;document id&gt;.pdf</code></td><td>Removed after the row; an <code>OSError</code> is logged and leaves an orphan file.</td></tr>
+</table></div>
+<p><strong>API shape</strong> (<code>DocumentOut</code>): <code>id</code>, <code>filename</code>, <code>status</code>, <code>stage</code> (finest-grained: queued, parsing, chunking, embedding, storing, ready, failed), <code>failed_stage</code>, <code>page_count</code>, <code>error</code> (always a fixed text), <code>created_at</code>, <code>metadata</code> {manufacturer, part_family, document_number, revision, published}, <code>progress</code> {pages_done, pages_total}.</p>
+
+<h2 id="implementation">Implementation pattern &amp; details</h2>
+<ol class="steps">
+<li><strong>Transitions</strong> live on the frozen <code>Document</code> (<code>domain/models.py</code>): <code>start_parsing</code>, <code>start_indexing</code>, <code>mark_ready</code>, <code>mark_failed</code> (needs a non-blank error, remembers <code>failed_stage</code>), <code>requeue</code>. <code>_to()</code> rejects illegal moves with <code>IllegalTransitionError</code>.</li>
+<li><strong>Claim</strong> (<code>PgJobQueue.claim_next</code>): one <code>UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED LIMIT 1)</code> picks the oldest <code>queued</code> job, or a <code>running</code> job whose <code>locked_at</code> is older than <code>stale_after_s</code> and that still has attempts left; it sets <code>running</code>, <code>locked_at = now()</code>, <code>attempts + 1</code>.</li>
+<li><strong>Give up</strong> (<code>fail_abandoned</code>, before every claim): stale <code>running</code> jobs with no attempts left are marked failed with <code>WORKER_STOPPED</code>; the document is failed with "processing stopped unexpectedly on every attempt; the file was not processed".</li>
+<li><strong>Automatic retry</strong> (<code>_record_failure</code>): if the error is not final and <code>attempts &lt; job_max_attempts</code> (2), the document is saved failed then requeued and the job goes back to <code>queued</code>; otherwise both end <code>failed</code>. <code>ParseTimeoutError</code>/<code>ParseFailedError</code> are final.</li>
+<li><strong>Manual retry</strong> (<code>RetryDocument</code>): only <code>failed</code> (else 409 with "only a failed document can be retried; this one is &lt;status&gt;"). Saves <code>queued</code>, then enqueues a new job with the request's app_tid; if enqueue throws, saves the document back as failed so it never sits queued without a job. KPI <code>documents.retries{outcome}</code>.</li>
+<li><strong>Delete</strong> (<code>DeleteDocument</code>): 404 if unknown; delete row (cascade), then blob. The worker notices on its next <code>update</code> (which returns false for a missing row) and raises <code>DocumentGoneError</code>, recorded as outcome <code>cancelled</code>.</li>
+<li><strong>File</strong> (<code>GetDocumentFile</code>): any status; <code>application/pdf</code>, <code>Content-Disposition: inline</code>, <code>X-Content-Type-Options: nosniff</code>; 404 "the stored file is missing" if the blob is gone.</li>
+<li><strong>List</strong> (<code>ListDocuments</code>): all documents, no paging or filter (<a href="07-gap-register.html#P-2">P-2</a>), no owner (<a href="07-gap-register.html#S-1">S-1</a>).</li>
+</ol>
+<div class="callout"><p><strong>Verified locally (2026-12-06):</strong> retry of a <code>queued</code> document → 409; after the worker failed the document, retry → 202 and a second job row (first <code>failed</code>, second <code>queued</code>); <code>DELETE</code> → 204, after which <code>documents</code> and <code>jobs</code> had 0 rows for it and the blob file was gone.</p></div>
+
+<h2 id="testing">Testing</h2>
+<div class="table-wrap"><table>
+<tr><th>Test file</th><th>Tests</th><th>Covers</th><th>Status</th></tr>
+<tr><td><code>unit/library/test_document_lifecycle.py</code></td><td>24</td><td>Every legal and illegal transition; stage/failed_stage</td><td rowspan="5">passed <span class="tag verified">2026-12-06</span></td></tr>
+<tr><td><code>unit/library/test_retry.py</code></td><td>7</td><td>Retry rules, enqueue failure rollback, KPIs</td></tr>
+<tr><td><code>unit/library/test_ingestion.py</code></td><td>33</td><td>Automatic retry, abandoned jobs, crash recovery (<code>_restart</code>)</td></tr>
+<tr><td><code>unit/library/test_documents_api.py</code></td><td>60</td><td>List/get/file/retry/delete status codes and bodies</td></tr>
+<tr><td><code>integration/test_pg_adapters.py</code></td><td>22</td><td>Claim with two connections (<code>SKIP LOCKED</code>), stale reclaim, give up, cascade</td></tr>
+</table></div>
+<p><strong>Recommended additions:</strong> a test that a delete during the <code>storing</code> step leaves no rows (cascade vs. late inserts — the FK should reject them; verify); a test for an orphan blob cleanup job if one is added.</p>
+
+<h2 id="local">How to test it locally</h2>
+<p>With the API (and optionally the worker) running as in <a href="06-build-test-run-deploy.html#local-loop">6 · local loop</a>; <code>samples/smoke.sh</code> runs most of these.</p>
+<pre><code>curl -s "$API/documents" | python3 -m json.tool | head -40
+curl -s -o /dev/null -w "%{http_code}\n" -X POST "$API/documents/$ID/retry"   # 409 unless failed
+curl -s -o /dev/null -w "%{http_code}\n" -X DELETE "$API/documents/$ID"       # 204
+curl -s -o /dev/null -w "%{http_code}\n" "$API/documents/$ID"                 # 404</code></pre>
+<p>Simulate a dead worker: claim a job, kill the worker with <code>kill -9</code>, set <code>PROCUREMENT_JOB_STALE_AFTER_S=5</code> and start it again; the job is reclaimed (attempt 2) or given up when attempts are used. <span class="tag read">from code reading</span></p>
+
+<h2 id="deployment">Deployment</h2>
+<ul>
+<li><strong>Config:</strong> <code>PROCUREMENT_JOB_MAX_ATTEMPTS</code> (2), <code>PROCUREMENT_JOB_STALE_AFTER_S</code> (default parse timeout + 300 s; must exceed the longest job), <code>PROCUREMENT_WORKER_POLL_INTERVAL_S</code>, <code>PROCUREMENT_BLOB_DIR</code>.</li>
+<li><strong>Volumes:</strong> blobs live on a named volume shared by API (write) and worker (read); deleting the DB volume without the blob volume (or the reverse) orphans data. Back up both together (<a href="07-gap-register.html#M-5">M-5</a>).</li>
+<li><strong>Operations:</strong> to retry many failed documents after fixing a broken worker image (C-1) there is no bulk endpoint; loop over <code>GET /api/documents</code> and call <code>/retry</code> for each <code>failed</code> one.</li>
+</ul>
+
+<h2 id="gaps">Gaps</h2>
+<div class="table-wrap"><table>
+<tr><th>Severity</th><th>Gap</th><th>Impact</th></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-1">S-1</a> No authentication or ownership</td><td>Anyone who can reach the API can list, download and delete every datasheet</td></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-7">S-7</a> Raw exception text in <code>jobs.last_error</code></td><td>Internal details stored next to user data</td></tr>
+<tr><td><span class="badge cor">Correctness</span></td><td><a href="07-gap-register.html#C-1">C-1</a> Infrastructure faults are final parse failures</td><td>No automatic recovery after fixing the worker</td></tr>
+<tr><td><span class="badge cor">Correctness</span></td><td><a href="07-gap-register.html#C-2">C-2</a> Upload not atomic</td><td>A crash can leave a <code>queued</code> document that never gets a job; retry refuses it (not failed)</td></tr>
+<tr><td><span class="badge sca">Scalability</span></td><td><a href="07-gap-register.html#P-2">P-2</a> Unbounded document list</td><td>The library polls the full list</td></tr>
+<tr><td><span class="badge mai">Maintainability</span></td><td><a href="07-gap-register.html#M-5">M-5</a> No backup/restore procedure</td><td>DB and blobs can drift apart on restore</td></tr>
+</table></div>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>

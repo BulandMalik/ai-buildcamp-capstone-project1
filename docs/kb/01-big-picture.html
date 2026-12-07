@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1 · Big picture — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Section 1</div>
+<h1>1 · Big picture</h1>
+<p class="lede">procurement-app lets an engineer or buyer upload electronics datasheets (PDF), ask questions in plain language, and get answers in which every datasheet value is cited; clicking a citation opens the exact page with the source box highlighted. It runs on one machine in Docker containers, keeps all storage local, and sends text and images only to the model provider you configure.</p>
+<div class="toc"></div>
+
+<h2 id="what-and-why">What it does and why</h2>
+<p>Datasheets are long, table-heavy PDFs where the wrong unit or the wrong revision is an expensive mistake (the design doc's own example: the ESD5581 text layer turns <code>0.1 µA</code> into <code>0.1 mA</code> because µ is set in the Adobe Symbol font). v1 therefore optimises for <strong>trustworthy, verifiable answers</strong> rather than breadth:</p>
+<ul>
+<li><strong>Grounded</strong>: answers come only from the selected datasheets; an uncited number-with-unit is replaced by "I couldn't find this in the selected datasheets." (<a href="04-06-assistant-chat.html#implementation">citation gate</a>).</li>
+<li><strong>Verifiable</strong>: each citation carries document, page and normalized boxes so the viewer highlights the source (<a href="04-08-web-ui.html">web UI</a>).</li>
+<li><strong>Scoped</strong>: only semiconductor and electronic-hardware questions; others are refused before any tool runs.</li>
+<li><strong>Honest about figures</strong>: anything read by a vision model is tagged <code>vision_model</code> and shown as approximate (<a href="04-07-diagram-mode.html">diagram mode</a>).</li>
+</ul>
+<p>Later phases (<code>docs/build-plan.md</code> 7–11, <code>docs/architecture.md</code> 3.5) add a part catalog, sourcing, personas and a metrics stack as <em>new bounded contexts</em>. Non-goals for v1: multi-tenant SaaS, editing PDFs, parametric cross-vendor search, mobile layout.</p>
+
+<h2 id="actors">Actors and neighbouring systems</h2>
+<div class="table-wrap"><table>
+<tr><th>Actor / system</th><th>Role</th><th>How it connects</th></tr>
+<tr><td>Engineer / buyer (single user)</td><td>Uploads datasheets, selects up to 20, asks questions, draws regions</td><td>Browser → <code>web</code> (nginx) on <code>127.0.0.1:8080</code>; no login</td></tr>
+<tr><td>Model provider: Azure OpenAI (default), OpenAI, or Ollama</td><td>Chat + scope classification, vision (diagram mode), embeddings</td><td>OpenAI-compatible HTTPS API from <code>api</code> and <code>worker</code>; one client per role, built in <code>bootstrap/model_endpoints.py</code></td></tr>
+<tr><td>Langfuse (optional, self-hosted)</td><td>Traces of every assistant run; datasets and experiments for evals</td><td>Python SDK callbacks from <code>api</code> (trace id = app_tid); UI on <code>127.0.0.1:3000</code></td></tr>
+<tr><td>Docling + local OCR models</td><td>Layout, tables, OCR of raster regions</td><td>In-process library inside a <strong>child process</strong> of the worker; models baked into the worker image, <code>HF_HUB_OFFLINE=1</code></td></tr>
+<tr><td>Developer + AI agents</td><td>Build the system phase by phase</td><td><code>/ship-feature</code> pipeline (<a href="00-ai-native-workflow.html">Section 0</a>), <code>make</code> targets</td></tr>
+<tr><td>Eval runner (<code>make eval</code>)</td><td>Asks the golden question sets and scores answers</td><td>HTTP client of <code>/api</code>, optional Langfuse experiment</td></tr>
+</table></div>
+
+<h2 id="context-diagram">Context diagram</h2>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  U(["Engineer / buyer<br/>(browser)"]) -- "HTTP 127.0.0.1:8080" --> APP
+  subgraph APP["procurement-app (Docker Compose, one machine)"]
+    WEB["web<br/>nginx + React"] --> API["api<br/>FastAPI"]
+    API --> DB[("Postgres 17<br/>+ pgvector")]
+    WRK["worker<br/>job loop + Docling child"] --> DB
+    API --- BL[("blobs volume<br/>documents/&lt;id&gt;.pdf")]
+    WRK --- BL
+  end
+  API -- "chat, scope, vision,<br/>query embeddings" --> MP["Model provider<br/>Azure OpenAI | OpenAI | Ollama"]
+  WRK -- "chunk embeddings" --> MP
+  API -. "traces (optional)" .-> LF["Langfuse<br/>self-hosted"]
+  EV(["make eval"]) -- "POST /api/chat" --> WEB
+  DEV(["Developer + AI agents"]) -. "make, /ship-feature" .-> APP
+</pre>
+<figcaption>Figure 1.1 — System context. Only <code>web</code> (and the Langfuse UI when added) publish a port, and only on 127.0.0.1.</figcaption>
+</figure>
+
+<h2 id="inputs">Every supported input, trigger and endpoint</h2>
+<div class="table-wrap"><table>
+<tr><th>Input / trigger</th><th>Meaning</th><th>Feature page</th></tr>
+<tr><td><code>GET /api/health</code></td><td>Liveness: <code>{"status":"ok","version":"0.1.0"}</code></td><td><a href="08-reference.html#routes">Reference</a></td></tr>
+<tr><td><code>POST /api/documents</code> (multipart <code>file</code>)</td><td>Upload a PDF: validate, dedupe by SHA-256, store, queue ingestion. 202 new, 200 duplicate</td><td><a href="04-01-document-upload.html">4.1</a></td></tr>
+<tr><td><code>jobs</code> row (worker poll every 2 s)</td><td>Ingest one document: parse, clean, chunk, embed, index</td><td><a href="04-02-parsing-elements.html">4.2</a>, <a href="04-03-chunk-embed-index.html">4.3</a></td></tr>
+<tr><td><code>GET /api/documents/{id}/elements?page=&amp;kind=</code></td><td>Parsed layout elements (boxes for snap-to-figure)</td><td><a href="04-02-parsing-elements.html">4.2</a></td></tr>
+<tr><td><code>GET /api/documents</code>, <code>GET /api/documents/{id}</code></td><td>List / status with <code>stage</code>, <code>failed_stage</code>, <code>progress</code>, metadata</td><td><a href="04-04-document-lifecycle.html">4.4</a></td></tr>
+<tr><td><code>GET /api/documents/{id}/file</code></td><td>The original PDF (inline) for the viewer, any status</td><td><a href="04-04-document-lifecycle.html">4.4</a></td></tr>
+<tr><td><code>POST /api/documents/{id}/retry</code></td><td>Re-queue a <code>failed</code> document (409 otherwise)</td><td><a href="04-04-document-lifecycle.html">4.4</a></td></tr>
+<tr><td><code>DELETE /api/documents/{id}</code></td><td>Delete row (cascades jobs, elements, chunks, vectors) and blob</td><td><a href="04-04-document-lifecycle.html">4.4</a></td></tr>
+<tr><td>Agent tool <code>search_datasheets(query)</code></td><td>Hybrid search over the selected ready documents</td><td><a href="04-05-hybrid-search.html">4.5</a></td></tr>
+<tr><td><code>POST /api/chat</code> (JSON → SSE)</td><td>Ask the assistant; streams <code>step</code>, <code>token</code>, <code>final</code>, <code>error</code></td><td><a href="04-06-assistant-chat.html">4.6</a></td></tr>
+<tr><td><code>POST /api/documents/{id}/regions/ask</code></td><td>Ask the vision model about a page region; returns answer + crop</td><td><a href="04-07-diagram-mode.html">4.7</a></td></tr>
+<tr><td>Agent tool <code>ask_about_selected_region</code></td><td>Same, inside a chat turn when a region is selected</td><td><a href="04-07-diagram-mode.html">4.7</a></td></tr>
+<tr><td>Browser UI actions</td><td>Upload, select, chat, click citation, diagram mode</td><td><a href="04-08-web-ui.html">4.8</a></td></tr>
+<tr><td><code>make eval</code> (<code>python -m procurement_app.evaluation.runner</code>)</td><td>Golden-set scoring, optional Langfuse experiment</td><td><a href="04-09-observability-evals.html">4.9</a></td></tr>
+<tr><td>API / worker startup</td><td>Apply pending <code>db/migrations</code>; check embedding model</td><td><a href="03-design-patterns.html#startup">3</a></td></tr>
+</table></div>
+<div class="callout warn"><p><code>GET /api/ready</code> is listed in <code>docs/architecture.md</code> section 7 but <strong>does not exist</strong> in the code. See <a href="07-gap-register.html#M-1">M-1</a>.</p></div>
+
+<h2 id="key-numbers">Key numbers</h2>
+<div class="table-wrap"><table>
+<tr><th>Number</th><th>Value</th><th>Source</th></tr>
+<tr><td>Worker poll interval (idle queue)</td><td>2.0 s</td><td><code>worker_poll_interval_s</code></td></tr>
+<tr><td>Job attempts</td><td>2 (parse timeout or parse crash is final at once)</td><td><code>job_max_attempts</code>, <code>_FINAL_ERRORS</code></td></tr>
+<tr><td>Parse timeout per document</td><td>1,200 s (20 min)</td><td><code>parse_timeout_s</code></td></tr>
+<tr><td>A <code>running</code> job counts as abandoned after</td><td>parse timeout + 300 s = 1,500 s</td><td><code>Settings.stale_after_s</code></td></tr>
+<tr><td>Upload limits</td><td>100 MB, 1,000 pages, not encrypted, <code>%PDF-</code> magic</td><td><code>max_upload_mb</code>, <code>max_pages</code></td></tr>
+<tr><td>Chunk size / prose overlap</td><td>1,200 / 200 characters</td><td><code>chunk_max_chars</code>, <code>chunk_overlap_chars</code></td></tr>
+<tr><td>Embeddings</td><td>1,024 dimensions, batches of 64</td><td><code>embedding_dim</code>, <code>BATCH_SIZE</code></td></tr>
+<tr><td>Retrieval</td><td>30 candidates per retriever, RRF k = 60, top 8 to the model</td><td><code>retrieval_candidates</code>, <code>RRF_K</code>, <code>top_k=8</code> (hard-coded, <a href="07-gap-register.html#C-4">C-4</a>)</td></tr>
+<tr><td>Agent tool rounds</td><td>4 (recursion limit 2 × 4 + 6)</td><td><code>agent_max_tool_rounds</code></td></tr>
+<tr><td>Chat request limits</td><td>question ≤ 2,000 chars, 1–20 documents, ≤ 20 history turns of ≤ 4,000 chars</td><td><code>ChatIn</code></td></tr>
+<tr><td>Region crop</td><td>220 dpi, ≤ 1,600 px long side, ≤ 4,000 chars of words, min area 0.0005</td><td><code>region_render_dpi</code>, <code>MAX_CROP_PX</code></td></tr>
+<tr><td>Model calls</td><td>timeout 120 s, 3 SDK retries with backoff (429)</td><td><code>model_timeout_s</code>, <code>MODEL_MAX_RETRIES</code></td></tr>
+<tr><td>Design volume</td><td>1 user, ~200 datasheets, ~20k pages, ~200k chunks; 1 ingestion at a time</td><td><code>docs/architecture.md</code> §2 (assumption, not measured)</td></tr>
+<tr><td>Target</td><td>16-page datasheet ingested in &lt; 3 min; first token &lt; 5 s</td><td>Definition of done §1 (not verified here)</td></tr>
+</table></div>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>

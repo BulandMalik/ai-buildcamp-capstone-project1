@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5 · Playbook: add a slice — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Build &amp; operate › 5</div>
+<h1>5 · Playbook: add a slice</h1>
+<p class="lede">The unit of extension is a <strong>hexagonal slice</strong>: a use case in <code>application/</code>, the ports it needs, one adapter per port, an inbound adapter (route, tool or worker step), a fake for every new port, tests, a KPI in the catalog and one wiring line in <code>bootstrap/</code>. This page says where each piece goes, gives a copy-ready template in house style, and lists the traps the architecture tests and reviewers will catch. Run it through the <a href="00-ai-native-workflow.html#pipeline">five-agent pipeline</a> (<code>/ship-feature</code>).</p>
+<div class="toc"></div>
+
+<h2 id="decide">Decide where it goes</h2>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart TD
+  Q["New behaviour"] --> A{"Which concept owns it?"}
+  A -- "documents, files, parsing,<br/>chunks, search" --> LIB["library"]
+  A -- "questions, answers,<br/>citations, scope" --> QA["qa"]
+  A -- "a selected page region" --> DG["diagram"]
+  A -- "none of these" --> NEW["Stop: a new context needs<br/>a plan and human approval"]
+  LIB --> B{"Does another context<br/>need to call it?"}
+  QA --> C{"Needs I/O<br/>(DB, model, file)?"}
+  DG --> C
+  B -- "yes" --> PUB["Add to library/application/published.py<br/>and a Protocol port in the caller"]
+  B -- "no" --> C
+  PUB --> C
+  C -- "yes" --> PORT["New Protocol in application/ports.py<br/>+ adapter in adapters/outbound/tech/<br/>+ fake in tests/fakes.py"]
+  C -- "no" --> PURE["Pure function in domain/"]
+  PORT --> IN{"How is it triggered?"}
+  PURE --> IN
+  IN -- "HTTP" --> RT["Route in adapters/inbound/http.py"]
+  IN -- "assistant" --> TL["Tool in qa/adapters/outbound/langgraph_assistant.py<br/>(read-only, scoped to selected ids)"]
+  IN -- "background" --> WK["Step in ProcessNextJob<br/>(fixed pipeline, not an agent)"]
+</pre>
+<figcaption>Figure 5a — Placement decision.</figcaption>
+</figure>
+
+<h2 id="exemplars">Exemplars to copy</h2>
+<div class="table-wrap"><table>
+<tr><th>Kind of change</th><th>Simplest example</th><th>Most complete example</th></tr>
+<tr><td>Read endpoint</td><td><code>GetDocument</code> + <code>GET /api/documents/{id}</code> (<code>library/application/documents.py</code>, <code>library/adapters/inbound/http.py</code>)</td><td><code>ListElements</code> + <code>GET …/elements</code> (query validation, 404/422 mapping, repository filter)</td></tr>
+<tr><td>Write endpoint</td><td><code>RetryDocument</code> + <code>POST …/retry</code> (state check, 409, rollback on enqueue failure, KPI)</td><td><code>UploadDocument</code> (validation rules, dedupe, blob + row + job, KPIs)</td></tr>
+<tr><td>Outbound port + adapter</td><td><code>BlobStore</code> → <code>local/blob_store.py</code></td><td><code>VisionModel</code> → <code>diagram/adapters/outbound/openai_compat/vision.py</code> (error scrubbing, token KPIs)</td></tr>
+<tr><td>Cross-context call</td><td><code>DocumentFiles</code> (library, published) used by diagram through <code>DocumentFileLocator</code></td><td><code>SearchPassages</code> used by qa through <code>PassageSearch</code></td></tr>
+<tr><td>Whole context slice</td><td>—</td><td>diagram: domain (<code>RegionQuestion</code>), use case (<code>AskAboutRegion</code>), 3 ports, adapter, router, fakes, contract tests, wiring in <code>build_diagram</code></td></tr>
+<tr><td>Pure domain rule</td><td><code>reciprocal_rank_fusion</code> (<code>library/domain/retrieval.py</code>)</td><td><code>chunk_elements</code> (<code>library/domain/chunking.py</code>)</td></tr>
+<tr><td>Assistant tool</td><td><code>list_documents</code></td><td><code>ask_about_selected_region</code> (conditional spec, error note, vision passage)</td></tr>
+</table></div>
+
+<h2 id="checklist">Files to change, in order</h2>
+<ol class="steps">
+<li><strong>Plan</strong>: <code>.ai/runs/&lt;YYYYMMDD-feature&gt;/01-plan.md</code> from <code>.ai/templates/</code>; read <code>docs/architecture.md</code> and the build-plan phase.</li>
+<li><strong>Schema</strong> (if any): new <code>db/migrations/000N_&lt;name&gt;.sql</code>, forward-only, <code>IF NOT EXISTS</code>; never edit a merged migration.</li>
+<li><strong>Domain</strong>: <code>&lt;context&gt;/domain/models.py</code> — frozen dataclasses that validate in <code>__post_init__</code>; stdlib + <code>shared</code> only.</li>
+<li><strong>Port</strong>: <code>&lt;context&gt;/application/ports.py</code> — a small <code>typing.Protocol</code>, synchronous.</li>
+<li><strong>Use case</strong>: <code>&lt;context&gt;/application/&lt;name&gt;.py</code> — ports via <code>__init__</code>, <code>measured(...)</code> around the work, specific exceptions.</li>
+<li><strong>KPI</strong>: add to <code>shared/kpis.py</code> first; labels from a fixed set (no ids, filenames or text).</li>
+<li><strong>Outbound adapter</strong>: <code>&lt;context&gt;/adapters/outbound/&lt;tech&gt;/&lt;name&gt;.py</code>, one port per module; SQL through <code>sql()</code> with bound parameters; convert library coordinates to <code>BBox</code> here, once.</li>
+<li><strong>Inbound adapter</strong>: route (Pydantic input model, map exceptions to status codes, no logic) or tool or worker step.</li>
+<li><strong>Fake</strong>: in-memory class in <code>backend/tests/fakes.py</code> + a conformance line at the bottom (<code>_x: ports.NewPort = FakeNewPort()</code>).</li>
+<li><strong>Wiring</strong>: <code>bootstrap/container.py</code> (build the adapter, pass it in) and, for a route, <code>bootstrap/main.py</code>.</li>
+<li><strong>Settings</strong> (if any): field in <code>bootstrap/settings.py</code> + line in <code>backend/.env.example</code>; secrets as <code>SecretStr</code>.</li>
+<li><strong>Frontend</strong> (if any): <code>frontend/src/features/&lt;area&gt;/</code>, calls via <code>apiFetch</code>, cross-feature talk via <code>shared/events.tsx</code>.</li>
+<li><strong>Docs</strong>: <code>docs/codebase-guide.md</code> entry; update this KB's feature page and gap register if a gap closes.</li>
+</ol>
+
+<h2 id="template">Code template</h2>
+<p>An illustrative read-only slice in the library context — <strong>not existing code</strong>: "list the jobs of a document". Names follow house style; adjust and delete what you do not need.</p>
+<pre><code># library/application/ports.py
+class JobHistory(Protocol):
+    def for_document(self, document_id: UUID) -&gt; list[JobRecord]: ...
+
+
+# library/application/job_history.py
+@dataclass(frozen=True, slots=True)
+class ListDocumentJobs:
+    """The jobs of one document, oldest first. Raises DocumentNotFoundError."""
+
+    documents: DocumentRepository
+    jobs: JobHistory
+    telemetry: Telemetry = field(default_factory=NoopTelemetry)
+
+    def execute(self, document_id: UUID) -&gt; list[JobRecord]:
+        with measured(self.telemetry, kpis.JOB_HISTORY_READS):  # add the KPI to shared/kpis.py first
+            if self.documents.get(document_id) is None:
+                raise DocumentNotFoundError(str(document_id))
+            return self.jobs.for_document(document_id)
+
+
+# library/adapters/outbound/postgres/job_history.py
+class PgJobHistory:
+    def __init__(self, pool: ConnectionPool[Connection[Any]]) -&gt; None:
+        self._pool = pool
+
+    def for_document(self, document_id: UUID) -&gt; list[JobRecord]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                sql(
+                    "SELECT id, status, attempts, created_at FROM jobs"
+                    " WHERE document_id = %s ORDER BY created_at LIMIT 100"
+                ),
+                (document_id,),
+            ).fetchall()
+        return [JobRecord(*row) for row in rows]  # never return last_error to clients (S-7)
+
+
+# library/adapters/inbound/http.py  (inside library_router)
+    @router.get("/{document_id}/jobs")
+    def jobs(document_id: UUID) -&gt; list[JobOut]:
+        try:
+            return [JobOut.of(j) for j in list_jobs.execute(document_id)]
+        except DocumentNotFoundError as exc:
+            raise _not_found() from exc
+
+
+# tests/fakes.py
+@dataclass
+class FakeJobHistory:
+    by_document: dict[UUID, list[JobRecord]] = field(default_factory=dict)
+
+    def for_document(self, document_id: UUID) -&gt; list[JobRecord]:
+        return list(self.by_document.get(document_id, []))
+
+_l_jobs: library_ports.JobHistory = FakeJobHistory()   # conformance line at the bottom</code></pre>
+
+<h2 id="rules">Rules and traps</h2>
+<div class="table-wrap"><table>
+<tr><th>Rule</th><th>Enforced by</th><th>Trap</th></tr>
+<tr><td>Contexts never import each other or <code>bootstrap</code></td><td><code>tests/architecture/test_layers.py</code></td><td>Importing a library type into qa "just for typing" fails the build; declare a qa port instead</td></tr>
+<tr><td><code>domain/</code> and <code>application/</code> are pure (no frameworks, no I/O libs)</td><td><code>test_core_layers_are_pure</code></td><td>Pydantic, psycopg, openai, langchain belong in adapters/bootstrap only</td></tr>
+<tr><td>Published use cases satisfy downstream ports</td><td><code>test_context_contracts.py</code></td><td>Renaming a method in <code>published.py</code> breaks qa/diagram structurally</td></tr>
+<tr><td>Every SQL statement through <code>sql()</code></td><td><code>test_sql_comment_usage.py</code></td><td>Raw strings lose the app_tid comment</td></tr>
+<tr><td>Every pypdfium2 call under <code>PDFIUM_LOCK</code></td><td><code>test_pdfium_lock_usage.py</code></td><td>Crashes under concurrency, not in unit tests</td></tr>
+<tr><td>Every port has a fake + conformance line</td><td><code>tests/unit/test_fakes.py</code>, mypy on the conformance lines</td><td>Tests that mock libraries instead of using fakes are rejected in review</td></tr>
+<tr><td>KPI labels declared in the catalog</td><td><code>check_labels</code> → <code>UnknownLabelError</code></td><td>Putting an id in a label raises at runtime</td></tr>
+<tr><td>Document status only via aggregate methods</td><td><code>IllegalTransitionError</code>, review</td><td>Use <code>update()</code> for progress so a deleted row is not re-created</td></tr>
+<tr><td>Vendor SDKs only in <code>openai_compat/</code> and <code>bootstrap/</code></td><td>Review only — the layer test lets any adapter import third-party packages</td><td>Provider is configuration, not code; a second SDK import elsewhere will not fail CI</td></tr>
+<tr><td>Never weaken the scope guard or citation gate to pass an eval</td><td>Review, security agent</td><td>Fix retrieval or prompts instead</td></tr>
+<tr><td>Frontend features never import each other; <code>fetch</code> only via <code>apiFetch</code></td><td><code>frontend/src/architecture.test.ts</code></td><td>Use the event bus</td></tr>
+</table></div>
+
+<h2 id="tests">Tests to write</h2>
+<ul>
+<li><strong>Domain</strong>: plain pytest on the pure function or value object (valid, invalid, edge).</li>
+<li><strong>Use case</strong>: with fakes from <code>tests/fakes.py</code> and <code>RecordingTelemetry</code>; assert KPI labels.</li>
+<li><strong>Route</strong>: FastAPI <code>TestClient</code> with the use case built on fakes; every status code in the docstring.</li>
+<li><strong>Adapter</strong>: <code>@pytest.mark.integration</code> against real Postgres (<code>make test-integration</code>); a <code>VectorIndex</code> adapter must also pass the shared contract test.</li>
+<li><strong>Graph/tool</strong>: <code>tests/scripted_llm.py</code> scripted replies — never a real model.</li>
+<li><strong>Gate</strong>: <code>make ai-test</code> (ruff, format, mypy, pytest with coverage, frontend typecheck + vitest) and <code>make ai-security</code>.</li>
+</ul>
+
+<h2 id="pr-checklist">PR checklist</h2>
+<ul>
+<li>Plan approved (<code>01-plan.md</code>), tester and security verdicts PASS (<code>03</code>, <code>04</code>), no unaccepted High/Critical.</li>
+<li>Branch <code>feat/&lt;feature&gt;</code>, small diff, no unrelated refactors.</li>
+<li>Migration forward-only and idempotent; rollback story written in the PR.</li>
+<li>New settings in <code>settings.py</code> and <code>backend/.env.example</code>; no secret in code, tests (use <code>sk-test</code>), plans or PR text.</li>
+<li>Inputs validated at the boundary; errors mapped to fixed user texts; no exception text to clients.</li>
+<li>Telemetry: KPI in the catalog, <code>measured(...)</code>, no ids in labels; logs via <code>logging</code>, no <code>print</code>.</li>
+<li>Docs: codebase guide, this KB's feature page and <a href="07-gap-register.html">gap register</a>.</li>
+<li>Human approves push; merge always by a human.</li>
+</ul>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>

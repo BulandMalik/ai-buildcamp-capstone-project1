@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.2 · Parsing &amp; elements — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Features › 4.2</div>
+<h1>4.2 · Parsing &amp; elements</h1>
+<p class="lede">The worker claims an <code>ingest</code> job, moves the document to <code>parsing</code>, runs Docling in an isolated child process (argv only, scrubbed environment, hard timeout, process-group kill), saves page progress as it goes, cleans the result with pure domain rules (Symbol-font remap, furniture removal, continued tables, footnotes) and stores the elements and the datasheet's own metadata. <code>GET /api/documents/{id}/elements</code> serves those elements to the viewer for snap-to-figure.</p>
+<div class="toc"></div>
+
+<h2 id="design">Overall design</h2>
+<figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant L as run_worker
+  participant P as ProcessNextJob
+  participant Q as PgJobQueue
+  participant D as PgDocumentRepository
+  participant I as IsolatedParser
+  participant C as parse_child (Docling)
+  participant E as PgElementRepository
+  L->>P: run_once()
+  P->>Q: fail_abandoned(WORKER_STOPPED)
+  P->>Q: claim_next()
+  Q-->>P: ClaimedJob(job_id, document_id, app_tid, attempts)
+  P->>P: bind_app_tid(job.app_tid)
+  P->>D: get(document_id), save(_restart(doc).start_parsing())
+  P->>I: parse(blob path, progress saver)
+  I->>C: Popen(argv, scrubbed env, new session)
+  loop every 0.5 s until exit or timeout
+    I->>I: read progress.json
+    I->>D: update(report_progress(done, total))
+  end
+  C-->>I: result.json (size-capped)
+  I-->>P: ParsedDocument
+  P->>P: extract_metadata, strip_nul, drop_page_furniture,<br/>merge_continued_tables, attach_footnotes, keep_valid
+  P->>E: replace(document_id, elements)
+  P->>D: save(start_indexing(page_count, metadata))
+  Note over P: continues with indexing (4.3)
+</pre>
+<figcaption>Figure 4.2a — Parse phase of one job.</figcaption>
+</figure>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  W["bootstrap/worker.py<br/>main()"] --> RW["run_worker<br/>(adapters/inbound/worker.py)"]
+  RW --> PNJ["ProcessNextJob<br/>(application/ingestion.py)"]
+  PNJ --> RULES["domain/parsing.py<br/>extract_metadata, drop_page_furniture,<br/>merge_continued_tables, attach_footnotes,<br/>strip_nul, keep_valid, remap_symbol"]
+  PNJ --> IP["IsolatedParser<br/>(docling/isolated.py)"]
+  IP --> PC["bootstrap/parse_child.py"]
+  PC --> CONV["docling/converter.py<br/>convert_pdf (4 pages per call)"]
+  CONV --> TR["docling/translate.py<br/>+ geometry.py (BBox once)"]
+  PC --> CODEC["docling/codec.py<br/>JSON, size caps"]
+  PNJ --> ER["PgElementRepository"]
+  PNJ --> DR["PgDocumentRepository"]
+  PNJ --> JQ["PgJobQueue"]
+  R["library_router.elements"] --> LE["ListElements"] --> ER
+</pre>
+<figcaption>Figure 4.2b — Components. Docling is imported only by the child process.</figcaption>
+</figure>
+
+<h2 id="data-model">Data model</h2>
+<div class="table-wrap"><table>
+<tr><th>Source</th><th>Store / field</th><th>Operation</th></tr>
+<tr><td>claim</td><td><code>jobs.status='running'</code>, <code>locked_at=now()</code>, <code>attempts+1</code></td><td>update</td></tr>
+<tr><td>lifecycle</td><td><code>documents.status</code> → <code>parsing</code>; <code>error</code>, <code>stage_progress</code> cleared</td><td>upsert (<code>save</code>)</td></tr>
+<tr><td>child progress</td><td><code>documents.stage_progress</code> = <code>{"stage":"parsing","pages_done":n,"pages_total":m}</code></td><td>update (never re-creates a deleted row)</td></tr>
+<tr><td>Docling item</td><td><code>elements</code>: <code>id</code>, <code>document_id</code> (FK cascade), <code>ordinal</code> (reading order), <code>kind</code> (heading, text, list_item, table, figure, caption, formula, footnote, page_furniture), <code>label</code> ("Table 2"), <code>text</code>, <code>source</code> (text_layer, ocr, vision_model), <code>section_path text[]</code>, <code>pages int[]</code>, <code>provenance jsonb</code> <code>[{"page","bbox":[x0,y0,x1,y1]}]</code>, <code>table_data jsonb</code> <code>{header_rows, rows, row_notes}</code></td><td>delete + insert in one transaction (<code>replace</code>)</td></tr>
+<tr><td>metadata rules</td><td><code>documents.manufacturer</code>, <code>part_family</code>, <code>document_number</code>, <code>revision</code>, <code>published</code></td><td>set on <code>start_indexing</code></td></tr>
+<tr><td>parser page count</td><td><code>documents.page_count</code></td><td>overwrites the upload's count (warning logged if different)</td></tr>
+<tr><td>failure</td><td><code>documents.error</code> (fixed text), <code>stage_progress.failed_stage</code>; <code>jobs.last_error</code> (≤ 500 chars), <code>jobs.status</code> queued/failed</td><td>update</td></tr>
+</table></div>
+<p>Boxes are converted from Docling's PDF points (bottom-left origin) to <code>BBox</code> normalized [0,1] with a top-left origin exactly once, in <code>docling/geometry.py</code>. Elements and tables round-trip through <code>domain/element_json.py</code>, which re-validates through the domain constructors.</p>
+
+<h2 id="implementation">Implementation pattern &amp; details</h2>
+<ol class="steps">
+<li><strong>Entry:</strong> <code>python -m procurement_app.bootstrap.worker</code> → migrations → pool → <code>CheckEmbeddingModel</code> → <code>run_worker(process_next_job, stop, worker_poll_interval_s)</code>.</li>
+<li><code>ProcessNextJob.run_once()</code>: give up abandoned jobs, claim one, bind its <code>app_tid</code> (or a new one), <code>_process(job)</code>. A missing document completes the job silently.</li>
+<li><code>_ingest</code>: <code>_restart(document)</code> (a <code>parsing</code>/<code>indexing</code> doc left by a crash is failed then requeued; <code>ready</code>/<code>failed</code> are requeued) → <code>start_parsing()</code> → <code>_parse</code>.</li>
+<li><code>IsolatedParser.parse</code>: temp dir; argv <code>[python, -m, procurement_app.bootstrap.parse_child, --pdf, --out, --progress, --options &lt;json&gt;, --app-tid]</code>; env limited to <code>CHILD_ENV_ALLOWLIST</code> (PATH, HOME, locale, TMPDIR, PYTHONPATH, VIRTUAL_ENV, DOCLING_ARTIFACTS_PATH, HF_*, thread counts) — <strong>no API keys, no DB URL</strong>; <code>start_new_session=True</code>; on exit, timeout or exception the whole process group gets SIGKILL.</li>
+<li>Child (<code>parse_child.main</code>): disables core dumps, binds the app_tid, imports Docling, <code>convert_pdf</code> 4 pages per call (progress after each batch), writes <code>result.json</code> atomically. Exit 0 = success, 1 = exception, 2 = input missing.</li>
+<li>Non-zero exit → <code>ParseFailedError</code>; time over <code>parse_timeout_s</code> → <code>ParseTimeoutError</code>; bad JSON / caps exceeded (<code>MAX_RESULT_BYTES</code> 256 MiB, <code>MAX_ELEMENTS</code> 200,000, 100,000 chars per string) → <code>InvalidParseResultError</code> → <code>ParseFailedError</code>. Both are <strong>final</strong>: no second attempt.</li>
+<li>Cleaning, fixed order (<code>ProcessNextJob._clean</code>): <code>extract_metadata</code> runs first on the raw elements (revision/date usually sit in footers) → <code>strip_nul</code> → <code>drop_page_furniture</code> (Docling furniture label, plus text in the top/bottom 8 % repeated on ≥ half the pages, digits folded) → <code>merge_continued_tables</code> → <code>attach_footnotes</code> (row notes from "6. Mounted on FR-4…") → <code>keep_valid</code> (drop elements without provenance or with an out-of-range page).</li>
+<li>Symbol font: characters whose font name contains "Symbol" are remapped (<code>remap_symbol</code>: m→µ, W→Ω, q→θ, p→π …) during translation, so <code>0.1 mA</code> becomes <code>0.1 µA</code> as printed.</li>
+<li>KPIs: <code>ingestion.stage.runs/duration{stage="parse"}</code> (outcome <code>cancelled</code> on delete), <code>ingestion.pages{ocr}</code>, <code>ingestion.elements{kind,source}</code>, <code>jobs{kind,outcome}</code>.</li>
+<li><code>GET /api/documents/{id}/elements?page=N&amp;kind=figure,table</code>: <code>page ≥ 1</code>; <code>kind</code> ≤ 200 chars, each must be an <code>ElementKind</code> (422 otherwise); 404 for an unknown document; ordered by <code>ordinal</code>; no pagination (<a href="07-gap-register.html#P-2">P-2</a>).</li>
+</ol>
+<div class="callout bad"><p><strong>Confirmed locally (2026-12-06):</strong> with the <code>worker</code> extra not installed, the child exits 1 with <code>ModuleNotFoundError: No module named 'docling'</code>; the job is failed after <strong>one</strong> attempt and the user sees <code>the PDF could not be parsed</code>. A deployment mistake thus marks every upload as a bad PDF, permanently (<a href="07-gap-register.html#C-1">C-1</a>). The child's own "parsing failed" log line also had <code>"app_tid": null</code> because it is logged outside the bound block (<a href="07-gap-register.html#M-3">M-3</a>).</p></div>
+<div class="callout"><p><strong>Fixed user texts</strong> (<code>user_message()</code>, <code>ingestion.py</code>): <code>the PDF could not be parsed</code>; <code>parsing took longer than N minutes and was stopped</code>; <code>processing failed because storage or the database was unavailable</code> (any <code>OSError</code>); <code>the document changed while it was being processed</code> (<code>IllegalTransitionError</code>); <code>processing failed because of an internal error</code>; <code>processing stopped unexpectedly on every attempt; the file was not processed</code> (abandoned).</p></div>
+
+<h2 id="testing">Testing</h2>
+<div class="table-wrap"><table>
+<tr><th>Test file</th><th>Tests</th><th>Covers</th><th>Status</th></tr>
+<tr><td><code>unit/library/test_ingestion.py</code></td><td>33</td><td>Lifecycle, app_tid binding, stages, failed stage, retry then failure, crash recovery, KPIs</td><td rowspan="7">passed <span class="tag verified">2026-12-06</span></td></tr>
+<tr><td><code>unit/library/test_ingestion_parsing.py</code></td><td>18</td><td>Stored elements and metadata, progress, timeouts, crashes, deletion mid-parse</td></tr>
+<tr><td><code>unit/library/test_parsing_rules.py</code></td><td>29</td><td>Pure rules on synthetic elements</td></tr>
+<tr><td><code>unit/library/test_docling_support.py</code>, <code>test_docling_translate.py</code></td><td>60 + 15</td><td>Geometry, options, codec; Docling → elements via docling-core</td></tr>
+<tr><td><code>unit/library/test_isolated_parser.py</code>, <code>test_ingestion_isolated.py</code></td><td>21 + 4</td><td>Child wrapper against scripted children: env scrub, timeout kill, progress, exit codes</td></tr>
+<tr><td><code>unit/library/test_worker_loop.py</code></td><td>4</td><td>Loop, stop event, exceptions</td></tr>
+<tr><td><code>integration/test_pg_adapters.py</code></td><td>22</td><td>Repositories, <code>SKIP LOCKED</code> with two workers, abandoned jobs (real Postgres)</td></tr>
+<tr><td><code>docling/test_real_docling.py</code></td><td>12</td><td>Real Docling on fixtures and synthetic PDFs</td><td><strong>not run</strong>: needs <code>uv sync --extra worker</code> + model files; deselected by default</td></tr>
+</table></div>
+<p><strong>Recommended additions:</strong> (1) treat a child that fails before reading the PDF (import error, missing model files) as a <em>worker</em> fault — retryable, alerting, distinct message — and test it; (2) a startup self-check in the worker that imports Docling and finds <code>DOCLING_ARTIFACTS_PATH</code>; (3) assert the child's failure log line carries the job's app_tid; (4) a CI job that runs <code>make test-parser</code> on the synthetic PDFs.</p>
+
+<h2 id="local">How to test it locally</h2>
+<ol class="steps">
+<li>Full parser (slow, needs PyTorch): <code>cd backend &amp;&amp; uv sync --extra worker</code>, then <code>make test-parser</code>, or run the worker image with <code>make up</code>.</li>
+<li>Without Docling (what was verified here): start the DB and API as in <a href="06-build-test-run-deploy.html#local-loop">6 · local loop</a>, upload the synthetic PDF, then run <code>cd backend &amp;&amp; uv run python -m procurement_app.bootstrap.worker</code> with the same environment.</li>
+<li>Expected without Docling: within ~2 s the document is <code>failed</code>, <code>error = the PDF could not be parsed</code>, <code>stage_progress = {"failed_stage": "parsing"}</code>; the job is <code>failed</code>, <code>attempts = 1</code>, <code>last_error = ParseFailedError: the parser process ended with exit status 1</code>. <span class="tag verified">observed 2026-12-06</span></li>
+<li>Expected with Docling: <code>stage</code> moves <code>parsing</code> (with <code>progress.pages_done</code>) → <code>chunking</code> → … → <code>ready</code>; then <code>curl "$API/documents/$ID/elements?page=1"</code> lists elements with normalized boxes.</li>
+</ol>
+<pre><code>SELECT status, error, stage_progress, page_count, revision, part_family FROM documents WHERE id = '&lt;id&gt;';
+SELECT status, attempts, left(last_error, 120) FROM jobs WHERE document_id = '&lt;id&gt;';
+SELECT ordinal, kind, label, pages, left(text, 60) FROM elements WHERE document_id = '&lt;id&gt;' ORDER BY ordinal LIMIT 20;</code></pre>
+
+<h2 id="deployment">Deployment</h2>
+<ul>
+<li><strong>Image:</strong> only the <code>worker</code> target installs Docling, Tesseract CLI (English) and the models (<code>layout tableformer rapidocr code_formula</code>, into <code>/opt/docling-models</code>, <code>HF_HUB_OFFLINE=1</code>). <code>mem_limit: 12g</code>; add <code>compose.gpu.yml</code> for an NVIDIA GPU.</li>
+<li><strong>Config:</strong> <code>PROCUREMENT_PARSE_TIMEOUT_S</code> (1200), <code>PROCUREMENT_OCR_MODE</code> (auto|off|force), <code>PROCUREMENT_OCR_ENGINE</code> (rapidocr|tesseract|off; <code>vision_llm</code> and <code>azure_document_intelligence</code> stop startup with <code>UnsupportedOcrEngineError</code>), <code>PROCUREMENT_FORMULA_ENRICHMENT</code>, <code>PROCUREMENT_JOB_MAX_ATTEMPTS</code>, <code>PROCUREMENT_JOB_STALE_AFTER_S</code>, <code>PROCUREMENT_WORKER_POLL_INTERVAL_S</code>.</li>
+<li><strong>Migrations:</strong> <code>0002_parsing.sql</code> (elements table, metadata columns), applied at startup.</li>
+<li><strong>Go-live checks:</strong> worker log shows <code>worker started</code>; upload the synthetic PDF and confirm it leaves <code>parsing</code> with elements stored. Watch for <code>ParseFailedError</code> on every document (= broken image, C-1).</li>
+<li><strong>Rollback:</strong> redeploy the previous worker image; failed documents can be retried with <code>POST /api/documents/{id}/retry</code> once fixed.</li>
+</ul>
+
+<h2 id="gaps">Gaps</h2>
+<div class="table-wrap"><table>
+<tr><th>Severity</th><th>Gap</th><th>Impact</th></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-7">S-7</a> Exception text and tracebacks persisted/logged</td><td>Absolute paths and library messages in <code>jobs.last_error</code> and logs</td></tr>
+<tr><td><span class="badge cor">Correctness</span></td><td><a href="07-gap-register.html#C-1">C-1</a> Broken worker install → permanent "could not be parsed"</td><td>Every upload fails until someone reads the logs; retries must be clicked one by one</td></tr>
+<tr><td><span class="badge cor">Correctness</span></td><td><a href="07-gap-register.html#C-3">C-3</a> Figure enrichment not implemented</td><td>Figure contents are not searchable although the setting says they are</td></tr>
+<tr><td><span class="badge sca">Scalability</span></td><td><a href="07-gap-register.html#P-3">P-3</a> One worker, one document at a time</td><td>Large backlogs drain at 1–3 s per page</td></tr>
+<tr><td><span class="badge sca">Scalability</span></td><td><a href="07-gap-register.html#P-2">P-2</a> Unbounded elements listing</td><td>Large documents return big payloads</td></tr>
+<tr><td><span class="badge mai">Maintainability</span></td><td><a href="07-gap-register.html#M-3">M-3</a> Child failure log has no app_tid</td><td>Harder to correlate a failed parse</td></tr>
+<tr><td><span class="badge mai">Maintainability</span></td><td><a href="07-gap-register.html#M-4">M-4</a> Real Docling tests never run in CI</td><td>Parser upgrades can break silently</td></tr>
+</table></div>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>

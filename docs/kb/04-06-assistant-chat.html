@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.6 · Assistant chat &amp; citation gate — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Features › 4.6</div>
+<h1>4.6 · Assistant chat &amp; citation gate</h1>
+<p class="lede"><code>POST /api/chat</code> streams Server-Sent Events from a LangGraph agent: a scope guard classifies the question, the agent calls read-only tools (search, list, region) for at most 4 rounds, and a framework-free gate (<code>finalize_answer</code>) decides what reaches the user — a cited answer, a labelled general answer without spec values, a library answer, "not found", or a refusal. A simpler fixed workflow engine can replace the agent by configuration.</p>
+<div class="toc"></div>
+
+<h2 id="design">Overall design</h2>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  START(["START"]) --> G["scope_guard<br/>LlmScopeClassifier<br/>(question + last 4 turns)"]
+  G -- "out_of_scope" --> R["refuse<br/>REFUSAL_MESSAGE"]
+  G -- "in scope" --> A["agent<br/>chat model + tool specs"]
+  A -- "tool calls and rounds &lt; 4" --> T["tools<br/>search_datasheets<br/>list_documents<br/>ask_about_selected_region"]
+  T --> A
+  A -- "no tool calls or 4 rounds used" --> F["finalize<br/>finalize_answer (citation gate)"]
+  R --> END(["END"])
+  F --> END
+</pre>
+<figcaption>Figure 4.6a — The graph (<code>qa/adapters/outbound/langgraph_assistant.py</code>). Recursion limit = 2 × rounds + 6.</figcaption>
+</figure>
+<figure class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant UI as ChatPanel (web)
+  participant R as chat_router
+  participant A as LangGraphAssistant
+  participant M as Chat model (OpenAI-compatible)
+  participant S as SearchPassages (library)
+  UI->>R: POST /api/chat {question, document_ids, history, region?}
+  R->>A: stream(AssistantRequest)
+  A->>M: classify scope (structured output)
+  R-->>UI: event: step "Checking the question is in scope"
+  A->>M: agent turn with tools
+  M-->>A: tool call search_datasheets(query)
+  A->>S: search(query, ids, 8)
+  S-->>A: passages numbered [1..n]
+  R-->>UI: event: step "Reading the datasheets"
+  A->>M: agent turn with sources
+  M-->>A: answer text with [n] markers (streamed)
+  R-->>UI: event: token (draft text)
+  A->>A: finalize_answer(text, sources, topic)
+  R-->>UI: event: final {kind, text, citations, sources}
+  Note over R,UI: any exception becomes event: error with UNAVAILABLE_MESSAGE
+</pre>
+<figcaption>Figure 4.6b — One question, end to end.</figcaption>
+</figure>
+
+<h2 id="data-model">Data model</h2>
+<p>The assistant stores nothing: no chat history table. History lives in the browser and is sent with every request.</p>
+<div class="table-wrap"><table>
+<tr><th>Object</th><th>Fields</th><th>Rules</th></tr>
+<tr><td><code>ChatIn</code> (request)</td><td><code>question</code> (1–2000, trimmed), <code>document_ids</code> (1–20 UUIDs), <code>history</code> (≤ 20 turns of {role: user|assistant, content 1–4000}), <code>region</code> {document_id, page ≥ 1, bbox[4]}</td><td>Region must be in <code>document_ids</code>; bbox validated by <code>BBox</code> (inside [0,1], non-empty, not tiny). 422 otherwise.</td></tr>
+<tr><td><code>Topic</code></td><td>component_specs, package_ordering, compliance_quality, design_application, procurement, library, out_of_scope</td><td><code>ScopeDecision</code> needs a non-blank reason (shown in traces)</td></tr>
+<tr><td><code>Answer</code></td><td><code>text</code>, <code>citations</code>, <code>kind</code>: cited, general, library, not_found, refused</td><td>Built only by <code>finalize_answer</code></td></tr>
+<tr><td><code>Citation</code></td><td><code>marker</code>, <code>document_id</code>, <code>page</code> (first page of the passage), <code>bboxes</code> (that page only), <code>snippet</code> (≤ 200 chars)</td><td>Markers outside 1..n are removed from the text</td></tr>
+<tr><td>SSE <code>final</code></td><td><code>{kind, text, citations:[{marker, document_id, page, bboxes, source, snippet}], sources:[{marker, document_id, pages, source, section_path}]}</code></td><td>Authoritative; replaces the streamed draft in the UI</td></tr>
+</table></div>
+
+<h2 id="implementation">Implementation pattern &amp; details</h2>
+<ol class="steps">
+<li><strong>Router</strong> (<code>qa/adapters/inbound/chat.py</code>): validates <code>ChatIn</code>, returns <code>StreamingResponse</code> (<code>text/event-stream</code>, <code>Cache-Control: no-cache</code>, <code>X-Accel-Buffering: no</code>). A sync generator; any exception is logged with traceback and becomes <code>event: error</code>.</li>
+<li><strong>Scope guard</strong>: <code>LlmScopeClassifier</code> uses <code>with_structured_output(ScopeVerdict)</code> with <code>SCOPE_PROMPT</code>, the last 4 history turns (<code>HISTORY_TURNS = 4</code>) and the question. KPI <code>assistant.scope{topic}</code>.</li>
+<li><strong>Agent</strong>: <code>SYSTEM_PROMPT</code> (in <code>qa/application/prompts.py</code>, framework-free) + history + question (+ a note when a region is selected). Tool specs: <code>search_datasheets</code> (query ≤ 300 chars), <code>list_documents</code>, and <code>ask_about_selected_region</code> only when a region is sent.</li>
+<li><strong>Tools</strong> are read-only and always limited to <code>request.document_ids</code>. Sources are numbered continuously across rounds (<code>format_sources(found, first_number)</code>), so <code>[n]</code> stays stable. Region answers become a passage tagged <code>vision_model</code>; an unavailable region returns a note instead of failing. Unknown tool names get a corrective message.</li>
+<li><strong>Gate</strong> (<code>qa/domain/models.py</code> <code>finalize_answer</code>): out_of_scope → refusal; ≥ 1 valid citation → cited; topic library → library answer; text starting with <code>General knowledge (not from your datasheets):</code> and containing <em>no</em> number-with-unit (regex <code>_SPEC_VALUE</code>: V, A, W, Hz, F, H, s, Ω, °C, ppm, ppb, dB, %) → general; else <code>I couldn't find this in the selected datasheets.</code> KPI <code>assistant.citation_gate{result=passed|replaced|refused}</code>.</li>
+<li><strong>Tracing</strong>: <code>TraceCallbacks</code> (bootstrap) adds a Langfuse handler when <code>PROCUREMENT_LANGFUSE_ENABLED</code>, with trace id = app_tid and <code>mask=redact_secrets</code>; <code>ModelKpiCallback</code> records <code>model.calls/duration/tokens</code>.</li>
+<li><strong>Workflow engine</strong> (<code>PROCUREMENT_QA_ENGINE=workflow</code>, <code>qa/application/workflow.py</code>): classify → one search (top 8) → one answer with <code>WORKFLOW_SYSTEM_PROMPT</code> → same gate. Useful as an eval baseline.</li>
+</ol>
+<div class="callout warn"><p><strong>Streamed draft is not gated</strong> <span class="tag read">from code reading — verify with a test</span>. <code>token</code> events carry the model's raw text before <code>finalize_answer</code> runs; the UI replaces the draft when <code>final</code> arrives, but until then (and permanently if the stream ends in <code>error</code>) the user can read uncited values (<a href="07-gap-register.html#C-8">C-8</a>).</p></div>
+<div class="callout bad"><p><strong>History is trusted client input</strong>: turns with <code>role: "assistant"</code> are passed to the scope classifier and the agent as real AI messages, so a client can forge prior "assistant" statements (<a href="07-gap-register.html#S-3">S-3</a>). The gate still blocks uncited spec values, which limits the damage.</p></div>
+
+<h2 id="testing">Testing</h2>
+<div class="table-wrap"><table>
+<tr><th>Test file</th><th>Tests</th><th>Covers</th><th>Status</th></tr>
+<tr><td><code>unit/qa/test_langgraph_assistant.py</code></td><td>21</td><td>Graph paths with <code>tests/scripted_llm.py</code>: refuse, tools, round limit, region tool, source numbering, streaming events</td><td rowspan="7">passed <span class="tag verified">2026-12-06</span></td></tr>
+<tr><td><code>unit/qa/test_scope_and_final_gate.py</code></td><td>16</td><td>Gate rules, spec-value regex, scope decisions</td></tr>
+<tr><td><code>unit/qa/test_citations.py</code></td><td>3</td><td>Marker resolution</td></tr>
+<tr><td><code>unit/qa/test_workflow_assistant.py</code></td><td>16</td><td>Baseline engine</td></tr>
+<tr><td><code>unit/qa/test_chat_router.py</code></td><td>9</td><td>Validation, SSE encoding, error event</td></tr>
+<tr><td><code>unit/qa/test_langchain_chat_model.py</code></td><td>3</td><td>Chat model adapter</td></tr>
+<tr><td><code>unit/test_observability_and_chat_model.py</code>, <code>test_eval_runner.py</code>, <code>test_evaluation.py</code></td><td>5 + 10 + 7</td><td>Callbacks, redaction, eval scoring</td></tr>
+</table></div>
+<p><strong>Not run:</strong> any test against a real model (none was available). <strong>Recommended additions:</strong> (1) a test that forged <code>assistant</code> history cannot change the scope decision for an out-of-scope question; (2) a UI test that an <code>error</code> after <code>token</code> events hides the draft; (3) a property test for <code>_SPEC_VALUE</code> on units it misses today (e.g. <code>mm</code>, <code>MHz</code> is covered via Hz, but <code>mil</code>, <code>J</code>, <code>lm</code>, <code>K</code> are not).</p>
+
+<h2 id="local">How to test it locally</h2>
+<ol class="steps">
+<li>Without a model (verified 2026-12-06): with the API pointed at an unreachable Ollama URL,
+<pre><code>curl -sN -X POST "$API/chat" -H 'Content-Type: application/json' \
+  -d '{"question":"What is the supply voltage?","document_ids":["'"$ID"'"]}'</code></pre>
+returns <code>event: error</code> with <code>The assistant could not answer right now…</code>; the API log has the traceback and app_tid. <span class="tag verified">observed</span></li>
+<li>Validation: <code>document_ids: []</code> or a region outside the selection → 422.</li>
+<li>With a model: add <code>compose.ollama.yml</code> to <code>COMPOSE_FILE</code> and run <code>make pull-models</code> (on macOS run Ollama natively instead and point <code>PROCUREMENT_OLLAMA_BASE_URL</code> at it), set <code>PROCUREMENT_LLM_PROVIDER=ollama</code> and a tool-calling model, upload and wait for <code>ready</code>, then ask. Expected sequence: <code>step</code> × n, <code>token</code> × n, one <code>final</code>. <span class="tag read">from code reading</span></li>
+<li>Graph behaviour without any model: <code>cd backend &amp;&amp; uv run pytest tests/unit/qa -q</code>.</li>
+</ol>
+
+<h2 id="deployment">Deployment</h2>
+<ul>
+<li><strong>Config:</strong> <code>PROCUREMENT_LLM_PROVIDER</code>, <code>PROCUREMENT_CHAT_MODEL</code>, provider endpoint/key settings, <code>PROCUREMENT_ALLOW_EXTERNAL_MODELS</code>, <code>PROCUREMENT_QA_ENGINE</code> (agent|workflow), <code>PROCUREMENT_AGENT_MAX_TOOL_ROUNDS</code> (1–10, default 4), <code>PROCUREMENT_MODEL_TIMEOUT_S</code>, <code>PROCUREMENT_LANGFUSE_*</code>.</li>
+<li><strong>Proxy:</strong> nginx must not buffer SSE; the response sets <code>X-Accel-Buffering: no</code>, and the web image's nginx config proxies <code>/api</code>.</li>
+<li><strong>Capacity:</strong> each open stream holds a threadpool thread and, during tool calls, a DB connection (pool max 8) (<a href="07-gap-register.html#P-4">P-4</a>). No per-client rate limit or token budget (<a href="07-gap-register.html#S-6">S-6</a>).</li>
+<li><strong>Privacy:</strong> with a cloud provider, the question, history and retrieved datasheet text go to the provider, and to Langfuse when enabled (<a href="07-gap-register.html#S-4">S-4</a>).</li>
+</ul>
+
+<h2 id="gaps">Gaps</h2>
+<div class="table-wrap"><table>
+<tr><th>Severity</th><th>Gap</th><th>Impact</th></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-3">S-3</a> Client-controlled history with forged assistant turns</td><td>Prompt-injection surface for scope guard and agent</td></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-4">S-4</a> Datasheet text and traces leave the machine with cloud providers</td><td>NDA exposure</td></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-6">S-6</a> No rate limit or cost cap</td><td>Cost and availability abuse</td></tr>
+<tr><td><span class="badge cor">Correctness</span></td><td><a href="07-gap-register.html#C-8">C-8</a> Streamed draft shown before the gate</td><td>Uncited values visible briefly, or permanently on error</td></tr>
+<tr><td><span class="badge cor">Correctness</span></td><td><a href="07-gap-register.html#C-7">C-7</a> Unready documents dropped silently</td><td>Misleading "not found"</td></tr>
+<tr><td><span class="badge cor">Correctness</span></td><td><a href="07-gap-register.html#C-4">C-4</a> Top-k not configurable</td><td>Setting has no effect</td></tr>
+<tr><td><span class="badge sca">Scalability</span></td><td><a href="07-gap-register.html#P-4">P-4</a> Sync SSE generators, pool of 8</td><td>Few concurrent chats saturate the API</td></tr>
+<tr><td><span class="badge mai">Maintainability</span></td><td><a href="07-gap-register.html#M-8">M-8</a> <code>assert</code> for runtime invariants (e.g. "graph ended without an answer")</td><td>Disappears under <code>python -O</code></td></tr>
+</table></div>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.1 · Document upload — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Features › 4.1</div>
+<h1>4.1 · Document upload</h1>
+<p class="lede"><code>POST /api/documents</code> accepts one PDF, rejects anything that must not be stored (not a PDF, too large, encrypted, too many pages, corrupt), deduplicates by SHA-256, writes the file to the blob store under its UUID, registers a <code>queued</code> <code>Document</code> and enqueues an <code>ingest</code> job carrying the request's <code>app_tid</code>. It answers in well under a second; ingestion happens later in the worker.</p>
+<div class="toc"></div>
+
+<h2 id="design">Overall design</h2>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart TD
+  A["POST /api/documents<br/>multipart file"] --> B["read max_upload_bytes + 1 bytes"]
+  B --> C{"check_pdf_bytes<br/>size, empty, %PDF-"}
+  C -- "too large" --> X413["413 FileTooLargeError"]
+  C -- "empty / no magic" --> X400["400 NotAPdfError"]
+  C -- "ok" --> D{"PdfiumInspector.inspect<br/>encrypted? pages?"}
+  D -- "corrupt / password" --> X400b["400 CorruptPdfError /<br/>EncryptedPdfError"]
+  D -- "pages &gt; max_pages" --> X400c["400 TooManyPagesError"]
+  D -- "ok" --> E{"find_by_sha256"}
+  E -- "exists" --> DUP["200 existing document<br/>duplicate: true"]
+  E -- "new" --> F["Document.register (queued)<br/>app_tid = current"]
+  F --> G["blobs.put documents/&lt;id&gt;.pdf"]
+  G --> H{"documents.save"}
+  H -- "UniqueViolation on sha256<br/>(concurrent upload)" --> H2["delete own blob,<br/>return winner, 200"]
+  H -- "other error" --> H3["delete blob, raise 500"]
+  H -- "ok" --> I{"queue.enqueue(id, app_tid)"}
+  I -- "error" --> I2["delete blob + row, raise 500"]
+  I -- "ok" --> OK["202 Accepted<br/>DocumentOut + duplicate: false"]
+</pre>
+<figcaption>Figure 4.1a — Upload flow (<code>UploadDocument.execute</code>). Nothing is written until every check passed.</figcaption>
+</figure>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  R["library_router.upload_document<br/>(adapters/inbound/http.py)"] --> UC["UploadDocument<br/>(application/documents.py)"]
+  UC --> UP["check_pdf_bytes, display_filename<br/>(domain/upload.py)"]
+  UC --> DOC["Document.register<br/>(domain/models.py)"]
+  UC --> INS["PdfInspector port<br/>PdfiumInspector"]
+  UC --> REPO["DocumentRepository port<br/>PgDocumentRepository"]
+  UC --> BLOB["BlobStore port<br/>LocalBlobStore"]
+  UC --> Q["JobQueue port<br/>PgJobQueue"]
+  UC --> T["Telemetry<br/>documents.uploads"]
+  REPO --> PG[("documents")]
+  Q --> PJ[("jobs")]
+  BLOB --> FS[("/data/blobs/documents/&lt;id&gt;.pdf")]
+</pre>
+<figcaption>Figure 4.1b — Components of the upload slice.</figcaption>
+</figure>
+
+<h2 id="data-model">Data model</h2>
+<div class="table-wrap"><table>
+<tr><th>Input</th><th>Store / field</th><th>Rule</th></tr>
+<tr><td>(generated)</td><td><code>documents.id</code> (uuid PK)</td><td><code>uuid4()</code>; also the blob key</td></tr>
+<tr><td>multipart <code>filename</code></td><td><code>documents.filename</code></td><td><code>display_filename()</code>: last path component, printable chars, ≤ 255, fallback <code>upload.pdf</code>; <strong>never used as a path</strong></td></tr>
+<tr><td>file bytes</td><td><code>documents.sha256</code> (char 64, UNIQUE <code>documents_sha256_key</code>)</td><td><code>hashlib.sha256(data).hexdigest()</code></td></tr>
+<tr><td>file bytes</td><td>blob <code>documents/&lt;id&gt;.pdf</code></td><td>atomic write (temp file, fsync, <code>os.replace</code>); keys that escape the root raise <code>InvalidBlobKeyError</code></td></tr>
+<tr><td>inspector result</td><td><code>documents.page_count</code></td><td>from pdfium; the parser's count wins later</td></tr>
+<tr><td>—</td><td><code>documents.status</code> = <code>queued</code>, <code>stage_progress</code> = <code>{}</code>, <code>error</code> = NULL</td><td><code>Document.register</code></td></tr>
+<tr><td>clock</td><td><code>documents.created_at</code>, <code>updated_at</code> (default now)</td><td>UTC</td></tr>
+<tr><td>request <code>X-App-Tid</code> / <code>traceparent</code></td><td><code>documents.created_app_tid</code>, <code>jobs.app_tid</code> (char 32)</td><td>validated hex; new id if missing/invalid</td></tr>
+<tr><td>—</td><td><code>jobs</code>: <code>id</code> (default <code>gen_random_uuid()</code>), <code>document_id</code> FK ON DELETE CASCADE, <code>kind='ingest'</code>, <code>status='queued'</code>, <code>attempts=0</code></td><td>indexed by <code>jobs_queued_idx</code> (partial, status = queued)</td></tr>
+</table></div>
+<div class="table-wrap"><table>
+<tr><th>Case</th><th>documents</th><th>jobs</th><th>blob</th><th>HTTP</th></tr>
+<tr><td>New file</td><td>insert</td><td>insert</td><td>write</td><td>202</td></tr>
+<tr><td>Same bytes uploaded before (any status)</td><td>no-op</td><td>no-op</td><td>no-op</td><td>200, <code>duplicate: true</code></td></tr>
+<tr><td>Concurrent duplicate loses the race</td><td>no-op (unique violation)</td><td>no-op</td><td>written then deleted</td><td>200</td></tr>
+<tr><td>Rejected file</td><td>no-op</td><td>no-op</td><td>no-op</td><td>400 / 413</td></tr>
+<tr><td>Enqueue fails</td><td>insert then delete</td><td>—</td><td>write then delete</td><td>500</td></tr>
+</table></div>
+
+<h2 id="implementation">Implementation pattern &amp; details</h2>
+<ol class="steps">
+<li><strong>Entry:</strong> <code>library_router(...).upload_document(file: UploadFile)</code> in <code>library/adapters/inbound/http.py</code>. Reads <code>file.file.read(max_upload_bytes + 1)</code> so an oversized body is detected without reading it all (but up to 100 MB + 1 byte is held in memory).</li>
+<li><code>UploadDocument.execute(filename, data)</code> → <code>_validate</code>: <code>check_pdf_bytes(data, max_bytes)</code> (size first, then empty, then <code>%PDF-</code>), then <code>PdfiumInspector.inspect(data)</code> (raises <code>CorruptPdfError</code> or <code>EncryptedPdfError</code>), then the encrypted flag and <code>max_pages</code>.</li>
+<li>Rejections count <code>documents.uploads{outcome="rejected", error_type}</code>; unexpected errors count <code>outcome="failure"</code>.</li>
+<li><code>_register</code> inside <code>measured(UPLOADS)</code>: SHA-256 lookup; <code>Document.register(...)</code> validates filename, digest length, app_tid shape, page count; blob <code>put</code>; <code>documents.save</code>; <code>queue.enqueue</code>. Outcome label <code>accepted</code> or <code>duplicate</code>.</li>
+<li>Router maps <code>FileTooLargeError</code> → 413 and other <code>UploadRejectedError</code> → 400 (<code>detail</code> = the exception message, written to be user-safe); sets 200 for duplicates; returns <code>UploadOut</code> (= <code>DocumentOut</code> + <code>duplicate</code>).</li>
+</ol>
+<div class="callout warn"><p><strong>Non-obvious behaviour.</strong> (1) The three writes are separate autocommit statements protected by compensation, not one transaction as <code>docs/architecture.md</code> 5.1 says; a process crash between <code>save</code> and <code>enqueue</code> leaves a <code>queued</code> document that no worker will ever pick up (<a href="07-gap-register.html#C-2">C-2</a>). (2) Uploading the bytes of a <em>failed</em> document returns that failed document as a duplicate instead of re-queuing it (<a href="07-gap-register.html#C-6">C-6</a>). (3) The content-type header is not checked; only the magic bytes matter. (4) Cross-site POSTs from another website are refused with 403 by the middleware before the body is read.</p></div>
+
+<h2 id="testing">Testing</h2>
+<div class="table-wrap"><table>
+<tr><th>Test file</th><th>Tests</th><th>Covers</th><th>Status</th></tr>
+<tr><td><code>tests/unit/library/test_upload_rules.py</code></td><td>23</td><td>Magic bytes, size, safe display names, <code>Document</code> fields</td><td rowspan="3">passed in full unit run (700 passed) <span class="tag verified">2026-12-06</span></td></tr>
+<tr><td><code>tests/unit/library/test_upload.py</code></td><td>24</td><td>Accepted, duplicate, race, rejections, cleanup after failures, KPIs</td></tr>
+<tr><td><code>tests/unit/library/test_documents_api.py</code></td><td>60</td><td>Routes with fakes, real pdfium and a real blob folder (shared with 4.2/4.4)</td></tr>
+<tr><td><code>tests/integration/test_api_flow.py</code></td><td>3</td><td>Whole app over HTTP on real Postgres</td><td>passed (41 integration passed, 1 skipped) <span class="tag verified">2026-12-06</span></td></tr>
+<tr><td><code>tests/unit/library/test_pdfium_inspector.py</code></td><td>8</td><td>Page count, encryption, corrupt files</td><td>passed</td></tr>
+</table></div>
+<p><strong>Recommended additions:</strong></p>
+<ul>
+<li>Crash-consistency: simulate a failure <em>after</em> <code>documents.save</code> but with the process killed (not an exception) and assert a reconciler re-enqueues orphan <code>queued</code> documents (needs the fix for C-2).</li>
+<li>Duplicate of a failed document: decide the rule (requeue vs. 200) and pin it with a test (C-6).</li>
+<li>Concurrency: two uploads of the same bytes in parallel against real Postgres → exactly one row, one job, one blob.</li>
+<li>Memory: an upload just above the limit is rejected with 413 without allocating more than <code>max_upload_bytes + 1</code>.</li>
+</ul>
+
+<h2 id="local">How to test it locally</h2>
+<p>Synthetic input: <code>docs/kb/samples/make_sample_datasheet.py</code> writes a one-page invented datasheet (part <code>EXAMPLE-OSC100</code>). <span class="tag verified">verified locally 2026-12-06</span></p>
+<pre><code>make dev-db                         # Postgres + pgvector on 127.0.0.1:5432
+make dev-api                        # API on :8000 (applies migrations)
+cd backend &amp;&amp; PYTHONPATH=. uv run python ../docs/kb/samples/make_sample_datasheet.py /tmp/example-osc100.pdf
+curl -sS -H "X-App-Tid: $(openssl rand -hex 16)" \
+  -F "file=@/tmp/example-osc100.pdf;type=application/pdf" http://127.0.0.1:8000/api/documents</code></pre>
+<p><strong>Expected:</strong> HTTP 202 with <code>"status": "queued"</code>, <code>"stage": "queued"</code>, <code>"page_count": 1</code>, <code>"duplicate": false</code>. The same command again returns 200 with <code>"duplicate": true</code>. A text file returns 400 <code>the file is not a PDF (missing %PDF- header)</code>. Observed exactly this on 2026-12-06.</p>
+<p><strong>Verify in the database</strong> (<code>docker exec -it procurement-dev-db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"</code>):</p>
+<pre><code>SELECT id, filename, status, page_count, created_app_tid FROM documents ORDER BY created_at DESC LIMIT 5;
+SELECT document_id, kind, status, attempts, app_tid FROM jobs ORDER BY created_at DESC LIMIT 5;</code></pre>
+<p>The blob is at <code>$PROCUREMENT_BLOB_DIR/documents/&lt;id&gt;.pdf</code>. The API log has one <code>procurement.documents.uploads</code> KPI line with <code>"outcome": "accepted"</code> and the same <code>app_tid</code> you sent.</p>
+
+<h2 id="deployment">Deployment</h2>
+<ul>
+<li><strong>Config:</strong> <code>PROCUREMENT_MAX_UPLOAD_MB</code> (100) <em>and</em> nginx <code>client_max_body_size 100m</code> must change together; <code>PROCUREMENT_MAX_PAGES</code> (1000); <code>PROCUREMENT_BLOB_DIR</code> (compose: <code>/data/blobs</code> on volume <code>blobs</code>).</li>
+<li><strong>Prerequisites:</strong> migration <code>0001_documents_jobs.sql</code> (applied automatically at startup); the <code>blobs</code> volume writable by uid 10001.</li>
+<li><strong>Go-live checks:</strong> upload the synthetic PDF through <code>web</code> (port 8080) and see 202; upload twice and see 200; check a <code>jobs</code> row exists.</li>
+<li><strong>Rollback:</strong> code-only; no data migration. Rows and blobs created by a bad version can be removed with <code>DELETE /api/documents/{id}</code>.</li>
+</ul>
+
+<h2 id="gaps">Gaps</h2>
+<div class="table-wrap"><table>
+<tr><th>Severity</th><th>Gap</th><th>Impact</th></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-1">S-1</a> No authentication or ownership</td><td>Anyone who can reach the API can upload, list and delete every datasheet</td></tr>
+<tr><td><span class="badge sec">Security</span></td><td><a href="07-gap-register.html#S-6">S-6</a> No rate limit; body buffered in memory</td><td>A few concurrent 100 MB uploads can exhaust API memory</td></tr>
+<tr><td><span class="badge cor">Correctness</span></td><td><a href="07-gap-register.html#C-2">C-2</a> Non-atomic register + enqueue</td><td>Orphan <code>queued</code> documents never processed</td></tr>
+<tr><td><span class="badge cor">Correctness</span></td><td><a href="07-gap-register.html#C-6">C-6</a> Duplicate of a failed document</td><td>Re-uploading does not retry; user must find the retry button</td></tr>
+<tr><td><span class="badge mai">Maintainability</span></td><td><a href="07-gap-register.html#M-1">M-1</a> Docs say "one transaction"</td><td>Misleads reviewers about failure modes</td></tr>
+</table></div>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>

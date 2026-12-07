@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2 · Architecture &amp; libraries — procurement-app KB</title>
+<link rel="stylesheet" href="assets/kb.css">
+<script src="assets/kb.js" defer></script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar"></nav>
+<main>
+<div class="breadcrumb"><a href="index.html">KB</a> › Section 2</div>
+<h1>2 · Architecture &amp; libraries</h1>
+<p class="lede">A modular monolith in Python split into three bounded contexts (<code>library</code>, <code>qa</code>, <code>diagram</code>), each built as a hexagon of ports and adapters, wired together in one composition root (<code>bootstrap/</code>). Two processes run the same package: the FastAPI <code>api</code> and the <code>worker</code>, which runs Docling in a child process per document. Postgres 17 + pgvector is the only database. A React app served by nginx is the only client.</p>
+<div class="toc"></div>
+
+<h2 id="stack">Tech stack</h2>
+<p>Versions are the <strong>locked</strong> versions (<code>backend/uv.lock</code>, <code>frontend/package-lock.json</code>) at commit <code>2846145</code>, or the image tag in the compose/Docker files. <span class="tag verified">versions read from lock files 2026-12-06</span></p>
+<div class="table-wrap"><table>
+<tr><th>Component</th><th>Version</th><th>Purpose</th></tr>
+<tr><td>Python</td><td>≥ 3.12 (<code>python:3.12-slim</code> images; local uv venv picked 3.13.5)</td><td>Backend runtime (<a href="07-gap-register.html#M-7">M-7</a>)</td></tr>
+<tr><td>FastAPI / Starlette</td><td>0.141.1 / 1.10.0</td><td>HTTP API, SSE streaming, middleware</td></tr>
+<tr><td>Postgres + pgvector</td><td><code>pgvector/pgvector:pg17</code> (observed 17.12, extension 0.8.7)</td><td>System of record, job queue, vectors (HNSW), full text</td></tr>
+<tr><td>Docling</td><td>2.155.0 (worker extra), docling-core 2.108.0</td><td>PDF layout, tables (TableFormer), OCR of raster regions</td></tr>
+<tr><td>LangGraph / LangChain</td><td>1.2.25 / core 1.8.5, langchain-openai 1.8.5</td><td>Assistant graph, chat model, structured output</td></tr>
+<tr><td>OpenAI SDK</td><td>3.61.0</td><td>Embeddings and vision on any OpenAI-compatible endpoint</td></tr>
+<tr><td>Langfuse</td><td>SDK 5.2.0; server images in <code>compose.observability.yml</code></td><td>Traces, datasets, eval experiments (optional)</td></tr>
+<tr><td>React / react-pdf</td><td>19.3.1 / 10.5.0 (pdfjs-dist 5.4.296)</td><td>UI and PDF viewer</td></tr>
+<tr><td>Vite / TypeScript / Vitest</td><td>7.3.8 / 5.9.3 / 3.2.7</td><td>Build, types, tests</td></tr>
+<tr><td>nginx</td><td><code>nginx:1.27-alpine</code> (build on <code>node:22-alpine</code>)</td><td>Serves the SPA, proxies <code>/api/</code>, SSE unbuffered, 100 MB bodies</td></tr>
+<tr><td>uv</td><td>0.9.x (<code>ghcr.io/astral-sh/uv:0.9</code>)</td><td>Python dependency manager and installer</td></tr>
+<tr><td>Docker Compose</td><td>project <code>procurement-app</code></td><td>Core stack + opt-in add-on files</td></tr>
+</table></div>
+
+<h2 id="libraries">Libraries in depth: what each one does here</h2>
+<p>For each library: where it is imported (the architecture rules restrict most of them to adapters or <code>bootstrap</code>), which of its APIs the code actually uses, and the traps that shaped the code. <span class="tag read">usage from code reading + grep 2026-12-06</span></p>
+
+<h3>Backend runtime (Python, <code>[project.dependencies]</code>)</h3>
+<div class="table-wrap"><table>
+<tr><th>Library (locked)</th><th>Where used</th><th>APIs used</th><th>Notes and traps</th></tr>
+<tr><td><strong>fastapi</strong> 0.141.1 (starlette 1.10.0)</td><td><code>bootstrap/http.py</code>, <code>bootstrap/main.py</code>, each context's <code>adapters/inbound/</code></td><td><code>APIRouter</code>, <code>UploadFile</code>/<code>File</code>, <code>Query</code>, <code>HTTPException</code>, <code>StreamingResponse</code>, <code>FileResponse</code>, <code>@app.middleware("http")</code>, <code>CORSMiddleware</code>, <code>TrustedHostMiddleware</code>, lifespan</td><td>Endpoints are plain <code>def</code> (sync), run in Starlette's thread pool; the chat stream is a sync generator, so each open stream holds a pool thread (<a href="07-gap-register.html#P-4">P-4</a>). Middleware added last runs first.</td></tr>
+<tr><td><strong>uvicorn[standard]</strong> 0.55.0</td><td>process entry (<code>Dockerfile</code>, <code>make dev-api</code>)</td><td><code>uvicorn procurement_app.bootstrap.main:create_app --factory</code></td><td><code>--factory</code> so building the app never connects to the DB; the lifespan does.</td></tr>
+<tr><td><strong>pydantic</strong> 2.14.4</td><td>HTTP models (<code>ChatIn</code>, <code>RegionAskIn</code>, <code>DocumentOut</code>…), <code>LlmScopeClassifier.ScopeVerdict</code></td><td><code>BaseModel</code>, <code>Field</code>, <code>field_validator</code>, <code>model_validator</code></td><td>Validation at the boundary; domain value objects re-validate (<code>BBox</code>, <code>RegionQuestion</code>). mypy plugin <code>pydantic.mypy</code>.</td></tr>
+<tr><td><strong>pydantic-settings</strong> 2.16.3</td><td><code>bootstrap/settings.py</code></td><td><code>BaseSettings</code>, <code>env_prefix="PROCUREMENT_"</code>, <code>env_file=".env"</code>, <code>SecretStr</code>, <code>PostgresDsn</code></td><td>Cross-field rules in one <code>model_validator</code> (consent, keys, overlap, HNSW dim). Keys stay <code>SecretStr</code> until <code>resolve_endpoint</code>.</td></tr>
+<tr><td><strong>python-multipart</strong> 0.0.34</td><td>implicit (FastAPI form parsing)</td><td>multipart upload</td><td>Upload is read with <code>file.file.read(max+1)</code>: in memory (<a href="07-gap-register.html#S-6">S-6</a>).</td></tr>
+<tr><td><strong>psycopg[binary,pool]</strong> 3.3.9 + <strong>psycopg-pool</strong> 3.3.3</td><td><code>library/adapters/outbound/postgres/*</code>, <code>pgvector/vector_index.py</code>, <code>bootstrap/container.py</code>, <code>bootstrap/migrations.py</code></td><td><code>ConnectionPool(open=False, kwargs={"autocommit": True, "connect_timeout": 10}, min_size=1, max_size=8, timeout=15)</code>, <code>conn.execute</code>, <code>conn.transaction()</code>, <code>cursor.executemany</code>, <code>Jsonb</code>, <code>errors.UniqueViolation</code>, <code>errors.ForeignKeyViolation</code></td><td><strong>Autocommit everywhere</strong>: each statement is its own transaction unless an adapter opens <code>conn.transaction()</code>. All SQL goes through <code>sql()</code> (typed <code>LiteralString</code>), parameters as <code>%s</code>.</td></tr>
+<tr><td><strong>pgvector</strong> (python) 0.5.1</td><td><em>not imported</em></td><td>—</td><td>The adapter sends vectors as text with a <code>::vector</code> cast so it needs no type registration; the package is an unused dependency (<a href="07-gap-register.html#M-2">M-2</a>).</td></tr>
+<tr><td><strong>openai</strong> 3.61.0</td><td><code>library/adapters/outbound/openai_compat/embedder.py</code>, <code>diagram/adapters/outbound/openai_compat/vision.py</code>, <code>bootstrap/model_endpoints.py</code></td><td><code>openai.OpenAI(base_url, api_key, timeout, max_retries=3)</code>, <code>embeddings.create</code>, <code>chat.completions.create</code> with an <code>image_url</code> data URL</td><td>One client class for Azure OpenAI (<code>{endpoint}/openai/v1/</code>), OpenAI and Ollama (<code>{base}/v1</code>). Errors are re-raised as <code>EmbeddingError</code>/<code>VisionModelError</code> <em>without</em> the SDK message (could echo request data).</td></tr>
+<tr><td><strong>pypdfium2</strong> 5.15.2</td><td><code>library/adapters/outbound/pdfium/</code> (inspector, renderer), <code>docling/converter.py</code> (page count)</td><td><code>PdfDocument</code>, page render, text page, char boxes, font names</td><td><strong>Not thread-safe</strong>: every call holds <code>PDFIUM_LOCK</code> (enforced by a test). Crops are rendered from the original PDF, rotation-aware, no Y flip; Symbol-font glyphs remapped.</td></tr>
+<tr><td><strong>langgraph</strong> 1.2.25</td><td><code>qa/adapters/outbound/langgraph_assistant.py</code> only</td><td><code>StateGraph</code>, <code>START</code>/<code>END</code>, <code>add_conditional_edges</code>, <code>add_messages</code>, <code>graph.stream(stream_mode=["updates","messages"])</code>, <code>recursion_limit</code></td><td>Only orchestrates; rules (scope, prompts, citation gate) live in framework-free code. No checkpointer: no server-side conversation memory.</td></tr>
+<tr><td><strong>langchain-core</strong> 1.8.5</td><td>qa outbound adapters, <code>bootstrap/telemetry.py</code>, <code>bootstrap/observability.py</code></td><td>messages (<code>SystemMessage</code>, <code>HumanMessage</code>, <code>AIMessage</code>, <code>ToolMessage</code>), <code>BaseChatModel.bind_tools</code>, <code>with_structured_output</code>, <code>BaseCallbackHandler</code></td><td>Tools are bound as OpenAI function specs (dicts), not <code>@tool</code> functions, to keep execution in our code.</td></tr>
+<tr><td><strong>langchain-openai</strong> 1.8.5</td><td><code>bootstrap/chat_models.py</code></td><td><code>ChatOpenAI(model, base_url, api_key, temperature=0.0, timeout, max_retries=3)</code></td><td>Same base URL scheme as the OpenAI SDK, so Azure v1, OpenAI and Ollama all work.</td></tr>
+<tr><td><strong>langfuse</strong> 5.2.0</td><td><code>bootstrap/observability.py</code>, <code>evaluation/runner.py</code></td><td><code>Langfuse(public_key, secret_key, base_url, environment, mask=redact_secrets)</code>, <code>langfuse.langchain.CallbackHandler(trace_context={"trace_id": app_tid})</code>, datasets/experiments</td><td>Imported lazily, only when <code>PROCUREMENT_LANGFUSE_ENABLED=true</code>. Media upload forced off so crops are not copied.</td></tr>
+<tr><td><strong>httpx</strong> 0.29.0</td><td><code>evaluation/runner.py</code></td><td>HTTP client for <code>make eval</code> (upload, poll, SSE chat)</td><td>Also a FastAPI <code>TestClient</code> dependency in tests.</td></tr>
+<tr><td><strong>pyyaml</strong> 6.0.4</td><td><code>evaluation/golden.py</code></td><td><code>yaml.safe_load</code></td><td>Golden sets in <code>docs/eval/golden-*.yaml</code>.</td></tr>
+<tr><td><strong>pillow</strong> 13.0.0</td><td>tests only (<code>tests/pdfs.py</code>, renderer tests)</td><td>image checks of rendered crops</td><td>Shipped as a runtime dependency although only tests use it (<a href="07-gap-register.html#M-2">M-2</a>).</td></tr>
+</table></div>
+
+<h3>Worker-only (<code>[project.optional-dependencies] worker</code>)</h3>
+<div class="table-wrap"><table>
+<tr><th>Library</th><th>Where used</th><th>APIs used</th><th>Notes</th></tr>
+<tr><td><strong>docling</strong> 2.155.0 (pulls PyTorch)</td><td><code>library/adapters/outbound/docling/converter.py</code>, run only inside the child <code>bootstrap/parse_child.py</code></td><td><code>DocumentConverter</code>, <code>PdfFormatOption</code>, <code>PdfPipelineOptions(do_ocr, ocr_options, do_table_structure=True, do_formula_enrichment, generate_parsed_pages=True, generate_picture_images=False)</code>, <code>RapidOcrOptions(backend="torch")</code> or <code>TesseractCliOcrOptions(lang=["eng"])</code>, <code>OcrMode.PDF_AWARE_LAYOUT_REGIONS</code>/<code>FULL_PAGE</code></td><td>Converts 4 pages per call (<code>BATCH_PAGES</code>) for memory and progress. Models (layout, tableformer, rapidocr, code_formula) are downloaded at image build; runtime is offline. The API image never installs it.</td></tr>
+<tr><td><strong>docling-core</strong> 2.108.0 (also a dev dependency)</td><td><code>docling/translate.py</code></td><td><code>DoclingDocument</code> item types, provenance boxes</td><td>Lets the Docling → <code>Element</code> translation be unit-tested without PyTorch.</td></tr>
+</table></div>
+
+<h3>Development and gates (<code>[dependency-groups] dev</code> + tools)</h3>
+<div class="table-wrap"><table>
+<tr><th>Tool</th><th>Version</th><th>Role</th></tr>
+<tr><td>pytest + pytest-cov</td><td>9.2.0</td><td>Unit (default), <code>-m integration</code>, <code>-m docling</code>; coverage gate 80 % (<code>AI_COV_MIN</code>)</td></tr>
+<tr><td>ruff</td><td>0.17.6</td><td>Lint (E, F, W, I, B, UP, S, SIM, RUF, N) + format, line length 100</td></tr>
+<tr><td>mypy</td><td>2.4.1</td><td><code>strict = true</code>, pydantic plugin</td></tr>
+<tr><td>bandit</td><td>1.9.4</td><td>Python SAST, <code>-ll</code>, tests excluded</td></tr>
+<tr><td>pip-audit</td><td>2.10.1</td><td>CVE audit of the exported lock (runtime + extras, no dev)</td></tr>
+<tr><td>semgrep</td><td>1.187.0 (uv tool)</td><td><code>p/default</code> rules (currently failing, <a href="07-gap-register.html#S-2">S-2</a>)</td></tr>
+<tr><td>gitleaks</td><td>Homebrew / pinned by <code>scripts/setup.sh</code></td><td>Secret scan of the working tree</td></tr>
+</table></div>
+
+<h3>Frontend</h3>
+<div class="table-wrap"><table>
+<tr><th>Library</th><th>Version</th><th>Where / how</th></tr>
+<tr><td>react, react-dom</td><td>19.3.1</td><td>All UI; no router library, no state library (reducers + hooks)</td></tr>
+<tr><td>react-pdf (pdfjs-dist)</td><td>10.5.0 (5.4.296)</td><td>Only imported in <code>features/viewer/PdfPage.tsx</code>; worker from the same package; <code>isEvalSupported: false</code>. nginx must serve <code>.mjs</code> as JavaScript (fixed in <code>nginx.conf</code>).</td></tr>
+<tr><td>vite + @vitejs/plugin-react</td><td>7.3.8 / 5.2.0</td><td>Dev server (proxy <code>/api</code> → <code>DEV_API_PROXY_TARGET</code> or <code>http://localhost:8000</code>), build</td></tr>
+<tr><td>vitest + jsdom + @testing-library/react</td><td>3.2.7 / 26.1.0 / 16.3.3</td><td>120 tests incl. <code>architecture.test.ts</code></td></tr>
+<tr><td>typescript</td><td>5.9.3</td><td>strict, <code>tsc -b</code></td></tr>
+</table></div>
+
+<h3>Container images</h3>
+<div class="table-wrap"><table>
+<tr><th>Image</th><th>Used by</th><th>Pinning</th></tr>
+<tr><td><code>pgvector/pgvector:pg17</code></td><td><code>db</code></td><td>major only</td></tr>
+<tr><td><code>python:3.12-slim</code>, <code>ghcr.io/astral-sh/uv:0.9</code></td><td><code>api</code>, <code>worker</code> builds</td><td>minor tag</td></tr>
+<tr><td><code>node:22-alpine</code>, <code>nginx:1.27-alpine</code></td><td><code>web</code> build</td><td>minor tag</td></tr>
+<tr><td><code>ollama/ollama:${OLLAMA_IMAGE_TAG:-latest}</code></td><td><code>compose.ollama.yml</code></td><td><strong>latest</strong> by default (<a href="07-gap-register.html#S-2">S-2</a>)</td></tr>
+<tr><td>Langfuse web/worker, <code>postgres:17</code>, ClickHouse, <code>redis:7</code>, MinIO</td><td><code>compose.observability.yml</code></td><td>tags from root <code>.env</code> with defaults</td></tr>
+</table></div>
+
+<h2 id="components">Component diagram</h2>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart TB
+  subgraph web["web (nginx + React)"]
+    LIBF["features/library"]
+    ASSF["features/assistant"]
+    VIEWF["features/viewer"]
+    SH["shared: api.ts, events.tsx, sse.ts"]
+  end
+  subgraph api["api process (FastAPI)"]
+    HTTP["bootstrap/http.py<br/>TrustedHost, CORS, app_tid + KPIs, cross-site guard"]
+    LR["library router"]
+    QR["qa chat router"]
+    DR["diagram router"]
+    subgraph library["library context"]
+      LUC["UploadDocument, List/Get/Delete/Retry,<br/>ListElements, SearchPassages,<br/>DocumentFiles, ListReadyDocuments"]
+    end
+    subgraph qa["qa context"]
+      AST["Assistant port<br/>LangGraphAssistant | WorkflowAssistant"]
+    end
+    subgraph diagram["diagram context"]
+      ASK["AskAboutRegion"]
+    end
+    CAT["bootstrap/catalog.py<br/>LibraryCatalog"]
+  end
+  subgraph worker["worker process"]
+    LOOP["run_worker"] --> PNJ["ProcessNextJob"]
+    PNJ --> CHILD["IsolatedParser<br/>child: parse_child + Docling"]
+  end
+  SH --> HTTP
+  HTTP --> LR --> LUC
+  HTTP --> QR --> AST
+  HTTP --> DR --> ASK
+  AST -- "PassageSearch" --> LUC
+  AST -- "DocumentCatalog" --> CAT --> LUC
+  AST -- "RegionQuestionAnswerer" --> ASK
+  ASK -- "DocumentFileLocator" --> LUC
+  LUC --> PG[("Postgres + pgvector")]
+  PNJ --> PG
+  LUC --- BLOB[("blob store")]
+  PNJ --- BLOB
+  AST --> MP["model provider"]
+  ASK --> MP
+  PNJ --> MP
+</pre>
+<figcaption>Figure 2.1 — Components. Arrows between contexts are ports satisfied by another context's published use case, wired in <code>bootstrap/container.py</code>; no context imports another.</figcaption>
+</figure>
+
+<h2 id="modules">Modules and responsibilities</h2>
+<div class="table-wrap"><table>
+<tr><th>Package</th><th>Responsibility</th><th>Key files</th></tr>
+<tr><td><code>shared/</code> (kernel, stdlib only)</td><td>Types exchanged between contexts and cross-cutting telemetry</td><td><code>kernel.py</code> (<code>BBox</code>, <code>Provenance</code>, <code>Passage</code>, <code>ContentSource</code>, boundary errors), <code>telemetry.py</code> (app_tid, <code>Telemetry</code>, <code>measured</code>), <code>kpis.py</code> (catalog)</td></tr>
+<tr><td><code>library/</code> (upstream)</td><td>Documents: upload, lifecycle, parsing, chunking, indexing, search; publishes use cases</td><td><code>domain/models.py</code> (aggregate), <code>domain/{upload,parsing,chunking,retrieval,element_json}.py</code>, <code>application/{documents,ingestion,published,embedding_check,ports}.py</code>, adapters for postgres, pgvector, docling, pdfium, local blob, openai_compat</td></tr>
+<tr><td><code>qa/</code> (downstream)</td><td>The assistant: scope, prompts, citation gate, engines, SSE</td><td><code>domain/{models,scope}.py</code>, <code>application/{ports,prompts,workflow,regions}.py</code>, <code>adapters/outbound/{langgraph_assistant,llm_scope_classifier,langchain_chat_model}.py</code>, <code>adapters/inbound/chat.py</code></td></tr>
+<tr><td><code>diagram/</code> (downstream)</td><td>Questions about a page region with a vision model</td><td><code>domain/models.py</code>, <code>application/{ask_region,ports,prompts}.py</code>, <code>adapters/outbound/openai_compat/vision.py</code>, <code>adapters/inbound/http.py</code></td></tr>
+<tr><td><code>bootstrap/</code> (composition root)</td><td>Settings, wiring, FastAPI app, process entry points, migrations, logging, tracing</td><td><code>settings.py</code>, <code>container.py</code>, <code>http.py</code>, <code>main.py</code>, <code>worker.py</code>, <code>parse_child.py</code>, <code>migrations.py</code>, <code>model_endpoints.py</code>, <code>chat_models.py</code>, <code>catalog.py</code>, <code>telemetry.py</code>, <code>observability.py</code></td></tr>
+<tr><td><code>evaluation/</code> (tooling)</td><td><code>make eval</code>: golden sets, scoring, Langfuse experiments</td><td><code>golden.py</code>, <code>scoring.py</code>, <code>runner.py</code></td></tr>
+<tr><td><code>frontend/src/</code></td><td>Shell + one folder per business area</td><td><code>App.tsx</code>, <code>config.ts</code>, <code>shared/</code>, <code>features/{library,assistant,viewer}</code></td></tr>
+</table></div>
+<p>Import rules (enforced by <code>tests/architecture/test_layers.py</code>): <code>shared</code> → stdlib only; <code>domain</code> → stdlib, <code>shared</code>, own domain; <code>application</code> → plus own application; <code>adapters</code> → third-party, <code>shared</code>, own context; contexts never import each other or <code>bootstrap</code>; <code>bootstrap</code> imports everything. Details in <a href="03-design-patterns.html#hexagon">Section 3</a>.</p>
+
+<h2 id="stores">Data stores and integrations</h2>
+<div class="table-wrap"><table>
+<tr><th>Store</th><th>What</th><th>Written by</th><th>Read by</th></tr>
+<tr><td><code>documents</code></td><td>Aggregate: status, stage_progress json, error, metadata, created_app_tid</td><td>UploadDocument, ProcessNextJob, RetryDocument, DeleteDocument</td><td>all document use cases, search (ready filter)</td></tr>
+<tr><td><code>jobs</code></td><td>Ingestion queue (<code>FOR UPDATE SKIP LOCKED</code>)</td><td>UploadDocument/RetryDocument (insert), worker (claim/complete/fail)</td><td>worker</td></tr>
+<tr><td><code>elements</code></td><td>Parsed layout elements with normalized boxes, table json</td><td>ProcessNextJob (replace)</td><td>ListElements (viewer snap)</td></tr>
+<tr><td><code>chunks</code> (+ generated <code>tsv</code>, GIN)</td><td>Retrieval units; system of record</td><td>ProcessNextJob (replace)</td><td>SearchPassages (hydrate), PgKeywordIndex</td></tr>
+<tr><td><code>chunk_vectors</code> (<code>vector(1024)</code>, HNSW cosine)</td><td>Ids + vectors + embedding model</td><td>PgVectorIndex.upsert</td><td>PgVectorIndex.search, CheckEmbeddingModel</td></tr>
+<tr><td><code>schema_migrations</code></td><td>Applied migration files</td><td><code>run_migrations</code></td><td><code>run_migrations</code></td></tr>
+<tr><td>Blob store (volume <code>blobs</code>, <code>PROCUREMENT_BLOB_DIR</code>)</td><td><code>documents/&lt;uuid&gt;.pdf</code>, atomic writes</td><td>UploadDocument, DeleteDocument</td><td>worker (parse), file route, renderer</td></tr>
+<tr><td>Model provider</td><td>Chat, scope, vision, embeddings</td><td>—</td><td>api (chat, vision, query embedding), worker (chunk embeddings)</td></tr>
+<tr><td>Langfuse (optional)</td><td>Traces, datasets, experiments; own Postgres/ClickHouse/Redis/MinIO</td><td>api (callbacks), eval runner</td><td>Langfuse UI</td></tr>
+</table></div>
+<p>Full column lists: <a href="08-reference.html#stores">Reference → stores</a>.</p>
+
+<h2 id="configuration">Configuration, profiles and environment</h2>
+<p>All backend settings are <code>PROCUREMENT_*</code> variables validated by <code>Settings</code> (<code>bootstrap/settings.py</code>); the full list with defaults is in <a href="08-reference.html#settings">Reference → settings</a>. There are no named profiles; instead the <strong>env-file layout</strong> and <strong>compose add-on files</strong> select the environment:</p>
+<div class="table-wrap"><table>
+<tr><th>File (from its <code>.env.example</code>)</th><th>Holds</th><th>Read by</th></tr>
+<tr><td><code>.env</code> (root)</td><td><code>COMPOSE_FILE</code>, ports, image tags, values shared by several services (<code>POSTGRES_*</code>, Langfuse keys/passwords)</td><td>docker compose interpolation; <code>scripts/with-dev-env.sh</code></td></tr>
+<tr><td><code>backend/.env</code></td><td>All <code>PROCUREMENT_*</code> (providers, keys, retrieval, ingestion, assistant, tracing, log level)</td><td><code>api</code>, <code>worker</code> (<code>env_file</code>); the app when run from <code>backend/</code></td></tr>
+<tr><td><code>frontend/.env</code></td><td>Public <code>VITE_*</code> (title, API base, poll interval) + <code>DEV_API_PROXY_TARGET</code>; <strong>never secrets</strong></td><td>Vite at dev/build time</td></tr>
+<tr><td><code>db/.env</code></td><td>Postgres server options</td><td><code>db</code></td></tr>
+</table></div>
+<p>Compose injects <code>PROCUREMENT_DATABASE_URL</code> (built from root <code>POSTGRES_*</code>), <code>PROCUREMENT_BLOB_DIR=/data/blobs</code> and <code>PROCUREMENT_MIGRATIONS_DIR=/app/db/migrations</code> into <code>api</code> and <code>worker</code>. <code>make secrets</code> (<code>scripts/gen-local-secrets.sh</code>) creates the four files and fills local passwords and Langfuse keys without printing them. Provider keys (Azure/OpenAI) are typed in by the human. AI tools are denied read access to every real <code>.env</code>.</p>
+<div class="callout warn"><p><strong>Consent switch:</strong> with <code>azure_openai</code> or <code>openai</code> as provider (or Azure Document Intelligence OCR), startup fails unless <code>PROCUREMENT_ALLOW_EXTERNAL_MODELS=true</code>. This is the line that confirms datasheet text and images may leave the machine (<a href="07-gap-register.html#S-4">S-4</a>). Use <code>ollama</code> for NDA datasheets.</p></div>
+
+<h2 id="topology">Runtime and deployment topology</h2>
+<figure class="diagram">
+<pre class="mermaid">
+flowchart LR
+  B(["Browser"]) -- "127.0.0.1:WEB_PORT (8080)" --> WEB
+  subgraph net["compose network (private)"]
+    WEB["web<br/>nginx:1.27-alpine<br/>/api/ proxy, SSE unbuffered, 100m body"] -- "http://api:8000" --> API["api<br/>python:3.12-slim, uid 10001<br/>uvicorn create_app --factory"]
+    API --> DB[("db<br/>pgvector/pgvector:pg17<br/>volume pgdata")]
+    WRK["worker<br/>Docling + PyTorch, uid 10001<br/>mem_limit 12g, HF_HUB_OFFLINE=1"] --> DB
+    API --- V[("volume blobs<br/>/data/blobs")]
+    WRK --- V
+    WRK -- "fork/exec per document" --> CH["parse child<br/>scrubbed env, own process group"]
+    OL["ollama (add-on)<br/>compose.ollama.yml"]
+    LF["langfuse-web + worker + db +<br/>clickhouse + redis + minio (add-on)"]
+  end
+  API -. "HTTPS" .-> AZ["Azure OpenAI / OpenAI"]
+  WRK -. "HTTPS" .-> AZ
+  API -.-> OL
+  WRK -.-> OL
+  API -.-> LF
+  B -. "127.0.0.1:3000" .-> LF
+</pre>
+<figcaption>Figure 2.2 — Topology of <code>docker-compose.yml</code> plus add-on files. Dashed lines exist only with the matching provider or add-on.</figcaption>
+</figure>
+<ul>
+<li><strong>Startup:</strong> <code>db</code> healthcheck (<code>pg_isready</code>) gates <code>api</code> and <code>worker</code>; both apply pending migrations under an advisory lock, open the pool, and run the embedding-model check.</li>
+<li><strong>Health:</strong> the API image has a Docker <code>HEALTHCHECK</code> on <code>/api/health</code>; there is no readiness endpoint (<a href="07-gap-register.html#C-5">C-5</a> and <a href="07-gap-register.html#M-1">M-1</a>).</li>
+<li><strong>Scale model:</strong> one worker, one document at a time; API concurrency bounded by the thread pool and the 8-connection DB pool (<a href="07-gap-register.html#P-3">P-3</a>, <a href="07-gap-register.html#P-4">P-4</a>).</li>
+<li><strong>Add-ons:</strong> <code>COMPOSE_FILE=docker-compose.yml:compose.observability.yml</code> etc.; <code>make up-all</code> = core + Langfuse. <code>compose.milvus.yml</code> and <code>compose.monitoring.yml</code> are planned (phases 7, 11), not present.</li>
+</ul>
+
+<div class="pager"></div>
+</main>
+</div>
+</body>
+</html>
