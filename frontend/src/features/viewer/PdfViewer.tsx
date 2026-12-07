@@ -3,9 +3,12 @@ import { apiFetch, apiUrl, describeError } from "../../shared/api";
 import { useEventBus } from "../../shared/events";
 import { Button } from "../../shared/ui/Button";
 import { ErrorText } from "../../shared/ui/ErrorText";
-import type { BBox, ContentSource } from "../../shared/types";
+import type { BBox, ContentSource, SelectedRegion } from "../../shared/types";
+import { fetchPageElements, type RegionCandidate } from "./api";
 import { HighlightOverlay } from "./HighlightOverlay";
 import { PdfPage } from "./PdfPage";
+import { RegionAnswerCard } from "./RegionAnswerCard";
+import { RegionSelector } from "./RegionSelector";
 
 export const ZOOM_LEVELS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 const DEFAULT_ZOOM = 2; // index of 1 (100%)
@@ -28,6 +31,11 @@ export function PdfViewer() {
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const titles = useRef(new Map<string, string>());
   const body = useRef<HTMLDivElement>(null);
+  // Diagram mode: the toggle and the selected region live on the bus, so chat stays in sync.
+  const [diagram, setDiagram] = useState(false);
+  const [region, setRegion] = useState<SelectedRegion | null>(null);
+  const regionRef = useRef<SelectedRegion | null>(null);
+  const [candidates, setCandidates] = useState<RegionCandidate[]>([]);
 
   useEffect(() => {
     const offs = [
@@ -43,6 +51,11 @@ export function PdfViewer() {
       }),
       bus.on("document:deleted", ({ documentId }) => {
         setOpen((cur) => (cur?.documentId === documentId ? null : cur));
+      }),
+      bus.on("diagram:mode", ({ enabled }) => setDiagram(enabled)),
+      bus.on("region:selected", ({ region: next }) => {
+        regionRef.current = next;
+        setRegion(next);
       }),
     ];
     return () => offs.forEach((off) => off());
@@ -77,6 +90,26 @@ export function PdfViewer() {
     if (highlight) scrollToHighlight();
   }, [highlight, scrollToHighlight]);
 
+  const pageNow = open ? (pageCount ? Math.min(Math.max(1, open.page), pageCount) : Math.max(1, open.page)) : 1;
+
+  // A selection belongs to one page of one document, and only exists in diagram mode.
+  useEffect(() => {
+    if (regionRef.current) bus.emit("region:selected", { region: null });
+  }, [bus, documentId, pageNow, diagram]);
+
+  // Detected figures and tables of the current page, for click-to-select.
+  const fileReady = loaded !== null && "file" in loaded;
+  useEffect(() => {
+    setCandidates([]);
+    if (!diagram || !documentId || !fileReady) return;
+    const ctrl = new AbortController();
+    fetchPageElements(documentId, pageNow, ctrl.signal).then(
+      (found) => setCandidates(found),
+      () => undefined, // no snap boxes: drag-select still works
+    );
+    return () => ctrl.abort();
+  }, [diagram, documentId, pageNow, fileReady]);
+
   const file = loaded && "file" in loaded && loaded.documentId === documentId ? loaded.file : null;
   const failure = loaded && "error" in loaded && loaded.documentId === documentId ? loaded.error : null;
 
@@ -88,7 +121,7 @@ export function PdfViewer() {
     );
   }
 
-  const page = pageCount ? Math.min(Math.max(1, open.page), pageCount) : Math.max(1, open.page);
+  const page = pageNow;
   const goto = (next: number) => setOpen({ ...open, page: next, highlight: null });
   const zoom = ZOOM_LEVELS[zoomIndex];
   const title = open.title ?? titles.current.get(open.documentId) ?? "Document";
@@ -123,10 +156,27 @@ export function PdfViewer() {
         >
           +
         </Button>
+        <Button
+          aria-pressed={diagram}
+          variant={diagram ? "primary" : "plain"}
+          onClick={() => bus.emit("diagram:mode", { enabled: !diagram })}
+        >
+          Diagram mode
+        </Button>
         {onPage && open.highlight?.source === "vision_model" && (
           <span className="approximate">Approximate: read from a figure</span>
         )}
       </header>
+      {diagram && !region && (
+        <p className="hint">Drag a box over a figure or table, or click one of the outlined areas.</p>
+      )}
+      {diagram && region && (
+        <RegionAnswerCard
+          key={`${region.documentId}-${region.page}-${region.bbox.join(",")}`}
+          region={region}
+          onClear={() => bus.emit("region:selected", { region: null })}
+        />
+      )}
       <div className="viewer-body" ref={body}>
         {failure && <ErrorText message={`Could not open the PDF: ${failure.message}`} appTid={failure.appTid} />}
         {!failure && !file && <p className="hint">Loading…</p>}
@@ -140,6 +190,15 @@ export function PdfViewer() {
             onRendered={scrollToHighlight}
           >
             {onPage && open.highlight && <HighlightOverlay bboxes={open.highlight.bboxes} />}
+            {diagram && (
+              <RegionSelector
+                candidates={candidates}
+                selected={region && region.documentId === open.documentId && region.page === page ? region.bbox : null}
+                onSelect={(bbox, label) =>
+                  bus.emit("region:selected", { region: { documentId: open.documentId, page, bbox, label } })
+                }
+              />
+            )}
           </PdfPage>
         )}
       </div>

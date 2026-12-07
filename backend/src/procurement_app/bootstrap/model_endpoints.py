@@ -19,7 +19,8 @@ import openai
 # Settings holds the validated configuration for each of them.
 from procurement_app.bootstrap.settings import ModelProvider, Settings
 
-# The embedder adapter; bootstrap is allowed to know concrete adapters.
+# Adapters for the model ports; bootstrap is allowed to know concrete adapters.
+from procurement_app.diagram.adapters.outbound.openai_compat.vision import OpenAICompatVision
 from procurement_app.library.adapters.outbound.openai_compat.embedder import (
     OpenAICompatEmbedder,
 )
@@ -97,5 +98,16 @@ def build_embedder(settings: Settings, telemetry: Telemetry) -> OpenAICompatEmbe
         dimension=settings.embedding_dim,
         provider=provider.value,
         send_dimensions=sends_dimensions(provider, settings.embedding_model),
+        telemetry=telemetry,
+    )
+
+
+def build_vision_model(settings: Settings, telemetry: Telemetry) -> OpenAICompatVision:
+    """The vision model of diagram mode: `PROCUREMENT_VISION_MODEL` on the LLM provider."""
+    provider = settings.llm_provider
+    return OpenAICompatVision(
+        build_client(resolve_endpoint(provider, settings), settings),
+        model=settings.vision_model,
+        provider=provider.value,
         telemetry=telemetry,
     )

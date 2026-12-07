@@ -31,12 +31,15 @@ from psycopg_pool import ConnectionPool
 # The validated configuration (environment variables and backend/.env).
 from procurement_app.bootstrap.catalog import LibraryCatalog
 from procurement_app.bootstrap.chat_models import build_chat_model
-from procurement_app.bootstrap.model_endpoints import build_embedder
+from procurement_app.bootstrap.model_endpoints import build_embedder, build_vision_model
 from procurement_app.bootstrap.observability import TraceCallbacks
 from procurement_app.bootstrap.settings import QaEngine, Settings, VectorStoreKind
 
 # The concrete KPI exporter for now: writes JSON log lines. Only bootstrap may import it.
 from procurement_app.bootstrap.telemetry import JsonLogTelemetry, ModelKpiCallback
+
+# Diagram context: the region-question use case.
+from procurement_app.diagram.application.ask_region import AskAboutRegion
 
 # Library context: adapters and use cases wired together below.
 # The parser runs Docling in a child process; this module never imports Docling itself.
@@ -44,6 +47,7 @@ from procurement_app.library.adapters.outbound.docling.isolated import IsolatedP
 from procurement_app.library.adapters.outbound.docling.options import docling_options
 from procurement_app.library.adapters.outbound.local.blob_store import LocalBlobStore
 from procurement_app.library.adapters.outbound.pdfium.inspector import PdfiumInspector
+from procurement_app.library.adapters.outbound.pdfium.renderer import PdfiumRenderer
 from procurement_app.library.adapters.outbound.pgvector.vector_index import PgVectorIndex
 from procurement_app.library.adapters.outbound.postgres.chunks import PgChunkRepository
 from procurement_app.library.adapters.outbound.postgres.documents import PgDocumentRepository
@@ -61,7 +65,11 @@ from procurement_app.library.application.documents import (
 )
 from procurement_app.library.application.embedding_check import CheckEmbeddingModel
 from procurement_app.library.application.ingestion import ProcessNextJob
-from procurement_app.library.application.published import ListReadyDocuments, SearchPassages
+from procurement_app.library.application.published import (
+    DocumentFiles,
+    ListReadyDocuments,
+    SearchPassages,
+)
 from procurement_app.qa.adapters.outbound.langchain_chat_model import LangChainChatModel
 from procurement_app.qa.adapters.outbound.langgraph_assistant import LangGraphAssistant
 from procurement_app.qa.adapters.outbound.llm_scope_classifier import LlmScopeClassifier
@@ -93,12 +101,20 @@ class LibraryModule:
     check_embedding_model: CheckEmbeddingModel
     # Catalog view (title, revision, pages) of ready documents, for the qa context.
     list_ready: ListReadyDocuments
+    # Where a ready document's PDF lives: handed to the diagram context's file locator port.
+    files: DocumentFiles
 
 
 # The Q&A context: one assistant, chosen by PROCUREMENT_QA_ENGINE.
 @dataclass(frozen=True, slots=True)
 class QaModule:
     assistant: Assistant
+
+
+# The Diagram context: questions about a selected page region, answered by a vision model.
+@dataclass(frozen=True, slots=True)
+class DiagramModule:
+    ask_region: AskAboutRegion
 
 
 class UnsupportedVectorStoreError(ValueError):
@@ -198,10 +214,31 @@ def build_library(settings: Settings, telemetry: Telemetry) -> LibraryModule:
         ),
         check_embedding_model=CheckEmbeddingModel(vectors, embedder),
         list_ready=ListReadyDocuments(documents),
+        files=DocumentFiles(documents, blobs),
     )
 
 
-def build_qa(settings: Settings, library: LibraryModule, telemetry: Telemetry) -> QaModule:
+def build_diagram(
+    settings: Settings, library: LibraryModule, telemetry: Telemetry
+) -> DiagramModule:
+    """Region questions: Library's PDF locator and pdfium renderer, plus the vision model."""
+    return DiagramModule(
+        ask_region=AskAboutRegion(
+            files=library.files,
+            renderer=PdfiumRenderer(),
+            vision=build_vision_model(settings, telemetry),
+            dpi=settings.region_render_dpi,
+            telemetry=telemetry,
+        )
+    )
+
+
+def build_qa(
+    settings: Settings,
+    library: LibraryModule,
+    diagram: DiagramModule,
+    telemetry: Telemetry,
+) -> QaModule:
     """The assistant. Engine `agent` (default): LangGraph with tools. Engine `workflow`: a
     fixed retrieve-then-answer pipeline. Both share the scope classifier, the search and the
     final citation gate, and both trace to Langfuse when it is enabled."""
@@ -216,6 +253,7 @@ def build_qa(settings: Settings, library: LibraryModule, telemetry: Telemetry) -
                 scope=scope,
                 passages=library.search_passages,
                 catalog=catalog,
+                regions=diagram.ask_region,
                 telemetry=telemetry,
             )
         )
@@ -225,6 +263,7 @@ def build_qa(settings: Settings, library: LibraryModule, telemetry: Telemetry) -
             scope=scope,
             passages=library.search_passages,
             catalog=catalog,
+            regions=diagram.ask_region,
             telemetry=telemetry,
             max_tool_rounds=settings.agent_max_tool_rounds,
             callbacks_for=callbacks,
@@ -240,8 +279,9 @@ class Container:
     settings: Settings
     # One telemetry instance, shared by every use case and adapter that records KPIs.
     telemetry: Telemetry
-    # One field per context: library, qa now; diagram (phase 6) later.
+    # One field per context.
     library: LibraryModule
+    diagram: DiagramModule
     qa: QaModule
 
 
@@ -253,9 +293,11 @@ def build_container(settings: Settings | None = None) -> Container:
     settings = settings or Settings()
     telemetry = JsonLogTelemetry()
     library = build_library(settings, telemetry)
+    diagram = build_diagram(settings, library, telemetry)
     return Container(
         settings=settings,
         telemetry=telemetry,
         library=library,
-        qa=build_qa(settings, library, telemetry),
+        diagram=diagram,
+        qa=build_qa(settings, library, diagram, telemetry),
     )

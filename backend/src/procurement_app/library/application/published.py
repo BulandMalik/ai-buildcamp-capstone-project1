@@ -21,16 +21,22 @@ from procurement_app.library.application.ports import (
 )
 from procurement_app.library.domain.retrieval import reciprocal_rank_fusion
 from procurement_app.shared import kpis
-from procurement_app.shared.kernel import Passage
+from procurement_app.shared.kernel import (
+    DocumentNotFoundError,
+    DocumentNotReadyError,
+    Passage,
+)
 from procurement_app.shared.telemetry import NoopTelemetry, Telemetry, measured
 
-
-class DocumentNotFoundError(LookupError):
-    pass
-
-
-class DocumentNotReadyError(RuntimeError):
-    pass
+__all__ = [
+    "DocumentFiles",
+    "DocumentNotFoundError",  # defined in shared.kernel; re-exported for existing callers
+    "DocumentNotReadyError",
+    "ListReadyDocuments",
+    "ReadyDocument",
+    "SearchPassages",
+    "blob_key",
+]
 
 
 def blob_key(document_id: UUID) -> str:

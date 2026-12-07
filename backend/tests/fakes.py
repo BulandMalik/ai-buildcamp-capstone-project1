@@ -15,6 +15,7 @@ from typing import BinaryIO
 from uuid import UUID, uuid4
 
 from procurement_app.diagram.application import ports as diagram_ports
+from procurement_app.library.adapters.outbound.pdfium.renderer import PdfiumRenderer
 from procurement_app.library.application import ports as library_ports
 from procurement_app.library.domain.models import (
     Chunk,
@@ -28,7 +29,13 @@ from procurement_app.library.domain.models import (
 from procurement_app.qa.application import ports as qa_ports
 from procurement_app.qa.domain.models import ChatMessage
 from procurement_app.qa.domain.scope import ScopeDecision, Topic
-from procurement_app.shared.kernel import BBox, Passage
+from procurement_app.shared.kernel import (
+    BBox,
+    DocumentNotFoundError,
+    DocumentNotReadyError,
+    PageOutOfRangeError,
+    Passage,
+)
 from procurement_app.shared.telemetry import Kpi, Telemetry, check_labels
 
 # ---------------------------------------------------------------- library
@@ -372,9 +379,17 @@ class FakeChatModel:
 
 @dataclass
 class FakeFileLocator:
+    """Paths under `root`; ids in `missing` or `not_ready` raise like Library's DocumentFiles."""
+
     root: Path
+    missing: set[UUID] = field(default_factory=set)
+    not_ready: set[UUID] = field(default_factory=set)
 
     def pdf_path(self, document_id: UUID) -> Path:
+        if document_id in self.missing:
+            raise DocumentNotFoundError(str(document_id))
+        if document_id in self.not_ready:
+            raise DocumentNotReadyError(str(document_id))
         return self.root / f"{document_id}.pdf"
 
 
@@ -382,19 +397,33 @@ class FakeFileLocator:
 class FakePageRenderer:
     png: bytes = b"\x89PNG\r\n\x1a\n"
     words: str = ""
+    page_count: int | None = None  # when set, pages outside 1..page_count raise
+    renders: list[tuple[int, BBox, int]] = field(default_factory=list)  # page, bbox, dpi
 
     def render_region(self, pdf_path: Path, page: int, bbox: BBox, dpi: int) -> bytes:
+        self._check(page)
+        self.renders.append((page, bbox, dpi))
         return self.png
 
     def words_in_region(self, pdf_path: Path, page: int, bbox: BBox) -> str:
+        self._check(page)
         return self.words
+
+    def _check(self, page: int) -> None:
+        if self.page_count is not None and not 1 <= page <= self.page_count:
+            raise PageOutOfRangeError(f"page {page} is outside 1..{self.page_count}")
 
 
 @dataclass
 class FakeVisionModel:
     reply: str = "Pin 6 is CLK."
+    error: Exception | None = None
+    calls: list[tuple[bytes, str, str]] = field(default_factory=list)  # image, question, context
 
     def ask(self, image_png: bytes, question: str, context: str) -> str:
+        self.calls.append((image_png, question, context))
+        if self.error is not None:
+            raise self.error
         return self.reply
 
 
@@ -419,10 +448,13 @@ class FakeDocumentCatalog:
 @dataclass
 class FakeRegionAnswerer:
     reply: str = "The curve crosses 1 A at about 0.55 V."
+    error: Exception | None = None
     asked: list[str] = field(default_factory=list)
 
     def answer(self, document_id: UUID, page: int, bbox: BBox, question: str) -> str:
         self.asked.append(question)
+        if self.error is not None:
+            raise self.error
         return self.reply
 
 
@@ -448,6 +480,9 @@ _q5: qa_ports.RegionQuestionAnswerer = FakeRegionAnswerer()
 _d1: diagram_ports.DocumentFileLocator = FakeFileLocator(root=_tmp)
 _d2: diagram_ports.PageRenderer = FakePageRenderer()
 _d3: diagram_ports.VisionModel = FakeVisionModel()
+# The real pdfium adapter serves both renderer ports (library's and diagram's).
+_l8r: library_ports.PageImageRenderer = PdfiumRenderer()
+_d2r: diagram_ports.PageRenderer = PdfiumRenderer()
 
 
 # ---------------------------------------------------------------- telemetry

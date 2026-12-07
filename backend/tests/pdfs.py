@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+from collections.abc import Sequence
 
 import pypdfium2 as pdfium
 
@@ -165,3 +166,62 @@ def make_scanned_pdf(text: str) -> bytes:
     content = b"q 612 0 0 200 0 400 cm /Im1 Do Q"
     pixels = _text_bitmap(text, width, height, 90)
     return _assemble([*_page_with(content, True), _image_object(pixels, width, height)])
+
+
+def make_text_pdf(
+    words: Sequence[tuple[str, float, float]],
+    *,
+    size: tuple[int, int] = (612, 792),
+    rotate: int = 0,
+    font_size: int = 12,
+    symbol_words: Sequence[tuple[str, float, float]] | None = None,
+) -> bytes:
+    """A one-page PDF with real text: each `(text, x, y)` is set in Helvetica with its
+    baseline origin at (x, y) in PDF points (bottom-left origin). `symbol_words` use the
+    Adobe Symbol font. `rotate` is the page's /Rotate (0, 90, 180 or 270)."""
+    content = b"".join(
+        b"BT /F1 %d Tf %g %g Td (%s) Tj ET\n" % (font_size, x, y, text.encode("latin-1"))
+        for text, x, y in words
+    ) + b"".join(
+        b"BT /F2 %d Tf %g %g Td (%s) Tj ET\n" % (font_size, x, y, text.encode("latin-1"))
+        for text, x, y in symbol_words or []
+    )
+    return _assemble(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Rotate %d /Contents 4 0 R "
+            b"/Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >>" % (size[0], size[1], rotate),
+            b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>",
+        ]
+    )
+
+
+def make_pinout_pdf() -> bytes:
+    """Page 1 of a tiny 'datasheet': a pinout figure (pin numbers and names in the top-left
+    quadrant, `VDD 10`, `CLK 6`, `GND 5`) and unrelated text in the bottom half."""
+    return make_text_pdf(
+        [
+            ("VDD 10", 80, 700),
+            ("CLK 6", 80, 670),
+            ("GND 5", 80, 640),
+            ("Ordering information", 80, 200),
+        ]
+    )
+
+
+def make_quadrant_pdf(size: tuple[int, int] = (200, 200)) -> bytes:
+    """A blank page with one solid red rectangle covering exactly its top-left quadrant."""
+    width, height = size
+    content = b"1 0 0 rg 0 %g %g %g re f" % (height / 2, width / 2, height / 2)
+    return _assemble(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Contents 4 0 R >>"
+            % (width, height),
+            b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content),
+        ]
+    )

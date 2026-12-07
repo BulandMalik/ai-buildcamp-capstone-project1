@@ -16,6 +16,7 @@ from procurement_app.qa.application.ports import (
     DocumentCatalog,
     FinalEvent,
     PassageSearch,
+    RegionQuestionAnswerer,
     ScopeClassifier,
     StepEvent,
     TokenEvent,
@@ -24,6 +25,7 @@ from procurement_app.qa.application.prompts import (
     WORKFLOW_SYSTEM_PROMPT,
     format_workflow_question,
 )
+from procurement_app.qa.application.regions import REGION_UNAVAILABLE, region_passage
 from procurement_app.qa.domain.models import AnswerKind, ChatMessage, finalize_answer, refuse
 from procurement_app.qa.domain.scope import NOT_FOUND_MESSAGE
 from procurement_app.shared import kpis
@@ -45,6 +47,7 @@ class WorkflowAssistant:
         scope: ScopeClassifier,
         passages: PassageSearch,
         catalog: DocumentCatalog,
+        regions: RegionQuestionAnswerer | None = None,
         telemetry: Telemetry | None = None,
         top_k: int = TOP_K,
     ) -> None:
@@ -52,6 +55,7 @@ class WorkflowAssistant:
         self._scope = scope
         self._passages = passages
         self._catalog = catalog
+        self._regions = regions
         self._t = telemetry or NoopTelemetry()
         self._top_k = top_k
 
@@ -76,6 +80,8 @@ class WorkflowAssistant:
 
             yield StepEvent("Reading the datasheets")
             found = self._passages.search(request.question, request.document_ids, self._top_k)
+            if (region_source := self._region_source(request)) is not None:
+                found = [region_source, *found]  # the selected region is source [1]
             selected = [e.title for e in self._catalog.list_ready(request.document_ids)]
             messages = self._messages(request, selected, found)
 
@@ -97,6 +103,19 @@ class WorkflowAssistant:
             self._t.count(kpis.CITATION_GATE, result=result)
             m.outcome = answer.kind.value
             yield FinalEvent(answer=answer, sources=tuple(found))
+
+    def _region_source(self, request: AssistantRequest) -> Passage | None:
+        """Diagram mode parity with the agent: ask the vision model about the selected region."""
+        if request.region is None or self._regions is None:
+            return None
+        region = request.region
+        try:
+            text = self._regions.answer(
+                region.document_id, region.page, region.bbox, request.question
+            )
+        except REGION_UNAVAILABLE:
+            return None  # answer from search results only
+        return region_passage(region, text)
 
     @staticmethod
     def _messages(

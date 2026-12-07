@@ -51,11 +51,21 @@ class RegionQuestionAnswerer(Protocol):
 # ---- Driving port: what the HTTP adapter calls ---------------------------------
 
 
+# Diagram's MIN_REGION_AREA (contexts do not import each other; a contract test keeps them equal).
+MIN_REGION_AREA = 0.0005
+
+
 @dataclass(frozen=True, slots=True)
 class SelectedRegion:
     document_id: UUID
     page: int
     bbox: BBox
+
+    def __post_init__(self) -> None:
+        if self.page < 1:
+            raise ValueError("region page must be >= 1")
+        if self.bbox.area < MIN_REGION_AREA:
+            raise ValueError("selected region is too small")
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +80,8 @@ class AssistantRequest:
             raise ValueError("question must be 1 to 2000 characters")
         if not self.document_ids:
             raise ValueError("select at least one document")
+        if self.region is not None and self.region.document_id not in self.document_ids:
+            raise ValueError("the selected region must belong to one of the selected documents")
 
 
 @dataclass(frozen=True, slots=True)

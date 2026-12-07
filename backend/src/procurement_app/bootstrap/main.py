@@ -15,6 +15,7 @@ from procurement_app.bootstrap.container import Container, build_container
 from procurement_app.bootstrap.http import create_http_app
 from procurement_app.bootstrap.migrations import migrate_database
 from procurement_app.bootstrap.telemetry import configure_logging
+from procurement_app.diagram.adapters.inbound.http import diagram_router
 from procurement_app.library.adapters.inbound.http import library_router
 from procurement_app.qa.adapters.inbound.chat import chat_router
 
@@ -47,11 +48,11 @@ def create_app(container: Container | None = None) -> FastAPI:
         max_upload_bytes=c.settings.max_upload_bytes,
     )
     chat = chat_router(c.qa.assistant)
-    # Phase 6: add the diagram router.
+    diagram = diagram_router(c.diagram.ask_region)
     return create_http_app(
         cors_origins=c.settings.cors_origins,
         allowed_hosts=c.settings.allowed_hosts,
-        routers=(library, chat),
+        routers=(library, diagram, chat),
         telemetry=c.telemetry,
         lifespan=lifespan,
     )

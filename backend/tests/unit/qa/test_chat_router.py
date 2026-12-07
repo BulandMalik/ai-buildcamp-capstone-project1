@@ -8,14 +8,22 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 from uuid import UUID, uuid4
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from procurement_app.diagram.application.ports import VisionModelError
 from procurement_app.evaluation.runner import parse_sse
 from procurement_app.qa.adapters.inbound.chat import chat_router
+from procurement_app.qa.application.ports import (
+    AssistantEvent,
+    AssistantRequest,
+    FinalEvent,
+    SelectedRegion,
+)
 from procurement_app.qa.application.workflow import WorkflowAssistant
-from procurement_app.qa.domain.models import ChatMessage
-from procurement_app.shared.kernel import ContentSource
+from procurement_app.qa.domain.models import ChatMessage, refuse
+from procurement_app.shared.kernel import BBox, ContentSource
 from tests.conftest import make_passage
 from tests.fakes import FakeDocumentCatalog, FakePassageSearch, FakeScopeClassifier
 
@@ -151,3 +159,88 @@ def test_a_provider_failure_ends_the_stream_with_a_readable_error() -> None:
     assert "could not answer right now" in message
     assert "sk-test" not in message and "Authorization" not in message
     assert all(name != "final" for name, _ in events)
+
+
+# ---------------------------------------------------------------- diagram mode (region)
+
+
+@dataclass
+class RecordingAssistant:
+    """Captures the request the router builds; ends with a fixed error or a refusal."""
+
+    error: Exception | None = None
+    requests: list[AssistantRequest] = field(default_factory=list)
+
+    def run(self, request: AssistantRequest) -> FinalEvent:
+        raise NotImplementedError
+
+    def stream(self, request: AssistantRequest) -> Iterator[AssistantEvent]:
+        self.requests.append(request)
+        if self.error is not None:
+            raise self.error
+        yield FinalEvent(answer=refuse(), sources=())
+
+
+def _region_client(assistant: RecordingAssistant) -> TestClient:
+    app = FastAPI()
+    app.include_router(chat_router(assistant), prefix="/api")
+    return TestClient(app)
+
+
+def _region_body(doc: UUID, **region: Any) -> dict[str, Any]:
+    box = {"document_id": str(doc), "page": 2, "bbox": [0.1, 0.2, 0.5, 0.6]} | region
+    return {"question": "VF at 1 A?", "document_ids": [str(doc)], "region": box}
+
+
+def test_a_region_is_validated_and_forwarded_to_the_assistant() -> None:
+    assistant = RecordingAssistant()
+    doc = uuid4()
+    response = _post(_region_client(assistant), _region_body(doc))
+    assert response.status_code == 200
+    list(parse_sse(response.iter_lines()))
+    region = assistant.requests[0].region
+    assert region == SelectedRegion(doc, 2, BBox(0.1, 0.2, 0.5, 0.6))
+
+
+def test_a_request_without_a_region_is_unchanged() -> None:
+    assistant = RecordingAssistant()
+    doc = uuid4()
+    body = {"question": "Max VDD?", "document_ids": [str(doc)], "region": None}
+    list(parse_sse(_post(_region_client(assistant), body).iter_lines()))
+    assert assistant.requests[0].region is None
+
+
+def test_invalid_regions_are_rejected_with_422_before_any_work() -> None:
+    assistant = RecordingAssistant()
+    client = _region_client(assistant)
+    doc = uuid4()
+    bad_regions: list[dict[str, Any]] = [
+        {"bbox": [-0.1, 0.2, 0.5, 0.6]},  # outside [0, 1]
+        {"bbox": [0.1, 0.2, 1.5, 0.6]},
+        {"bbox": [0.5, 0.2, 0.5, 0.6]},  # zero width
+        {"bbox": [0.6, 0.2, 0.5, 0.6]},  # inverted
+        {"bbox": [0.1, 0.2, 0.11, 0.21]},  # accidental click: area < 0.0005
+        {"bbox": [0.1, 0.2, 0.5]},  # wrong length
+        {"page": 0},
+        {"document_id": str(uuid4())},  # not one of document_ids
+        {"document_id": "not-a-uuid"},
+    ]
+    for region in bad_regions:
+        assert _post(client, _region_body(doc, **region)).status_code == 422, region
+    assert assistant.requests == []
+
+
+def test_a_vision_failure_ends_the_stream_with_a_safe_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake_key = "sk-test-key"
+    assistant = RecordingAssistant(
+        error=VisionModelError("vision request to openai failed (HTTP 429)")
+    )
+    doc = uuid4()
+    response = _post(_region_client(assistant), _region_body(doc))
+    events = list(parse_sse(response.iter_lines()))
+    assert [name for name, _ in events] == ["error"]
+    assert "could not answer right now" in events[0][1]["message"]
+    assert fake_key not in response.text and "base64" not in response.text
+    assert fake_key not in caplog.text
