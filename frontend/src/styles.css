@@ -131,3 +131,25 @@ button { font: inherit; }
 .highlight {
   position: absolute; background: rgb(255 214 0 / 0.35); outline: 2px solid rgb(230 160 0 / 0.9);
 }
+
+/* Diagram mode */
+.region-layer { position: absolute; inset: 0; cursor: crosshair; touch-action: none; }
+.region-snap {
+  position: absolute; padding: 0; background: rgb(31 95 191 / 0.08); cursor: pointer;
+  border: 2px dashed rgb(31 95 191 / 0.7);
+}
+.region-snap:hover, .region-snap:focus-visible { background: rgb(31 95 191 / 0.22); }
+.region-selected { position: absolute; pointer-events: none; border: 2px solid var(--accent); background: rgb(31 95 191 / 0.15); }
+.region-draft { position: absolute; pointer-events: none; border: 2px dotted var(--accent); background: rgb(31 95 191 / 0.1); }
+.region-card { border: 1px solid var(--border); border-radius: 6px; padding: 8px; margin-bottom: 8px; background: #fff; }
+.region-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.region-ask { display: flex; gap: 8px; }
+.region-ask input { flex: 1; font: inherit; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; }
+.region-answer { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+.region-crop { max-width: 100%; max-height: 220px; align-self: flex-start; object-fit: contain; border: 1px solid var(--border); background: #fff; }
+.region-pill {
+  display: flex; align-items: center; gap: 6px; margin-top: 6px; padding: 2px 8px; font-size: 0.85rem;
+  border: 1px solid var(--accent); border-radius: 999px; color: var(--accent); width: fit-content;
+}
+.turn-region { display: inline-block; margin-left: 6px; padding: 0 6px; font-size: 0.75rem; border: 1px dashed var(--accent); border-radius: 999px; color: var(--accent); }
+.chat-tools { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
