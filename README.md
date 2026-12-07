@@ -7,12 +7,15 @@ open the exact page and highlight the source. Diagram mode lets you draw a box a
 a figure or table and ask a vision model about it. The app runs in local
 containers; models come from Azure OpenAI by default, or OpenAI or Ollama.
 
+- **Run it and read the code:** [`docs/how-to-run-and-read.md`](docs/how-to-run-and-read.md)
 - Design: [`docs/architecture.md`](docs/architecture.md)
 - Build plan (one `/ship-feature` per phase): [`docs/build-plan.md`](docs/build-plan.md)
 - What each file does: [`docs/codebase-guide.md`](docs/codebase-guide.md)
 - AI dev pipeline: [`AI-PIPELINE.md`](AI-PIPELINE.md) and [`AGENTS.md`](AGENTS.md)
 
-Status: **phase 0 scaffold**. Only `/api/health` works; phases 1 to 8 build the rest.
+Status: upload, ingestion, retrieval, streaming chat with citations, the web UI,
+and diagram mode are in the tree. Milvus, conversation history, and dashboards
+are later phases. See [`docs/how-to-run-and-read.md`](docs/how-to-run-and-read.md).
 
 ## Quick start (default: Azure OpenAI)
 
