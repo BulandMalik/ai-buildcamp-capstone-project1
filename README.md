@@ -7,6 +7,10 @@ open the exact page and highlight the source. Diagram mode lets you draw a box a
 a figure or table and ask a vision model about it. The app runs in local
 containers; models come from Azure OpenAI by default, or OpenAI or Ollama.
 
+If this project is useful to you, please give it a star on
+[GitHub](https://github.com/BulandMalik/ai-buildcamp-capstone-project1). It helps other
+engineers find the project.
+
 - **Run it and read the code:** [`docs/how-to-run-and-read.md`](docs/how-to-run-and-read.md)
 - Design: [`docs/architecture.md`](docs/architecture.md)
 - Build plan (one `/ship-feature` per phase): [`docs/build-plan.md`](docs/build-plan.md)
@@ -133,3 +137,12 @@ In Cursor agent chat, run the next phase from `docs/build-plan.md`, for example:
 ```
 
 The pipeline stops for your approval after planning and again before any push.
+
+## License
+
+This project is licensed under the MIT License. See [`LICENSE`](LICENSE) for the full
+text. You may use, copy, modify, and distribute it, including in commercial projects,
+as long as the copyright notice and license are kept.
+
+If you find it helpful, please give the repository a star on GitHub and share it with
+your team. Thank you!
